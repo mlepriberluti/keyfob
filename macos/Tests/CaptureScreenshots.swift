@@ -272,7 +272,7 @@ enum CaptureScreenshots {
                     onCleanupAWSFiles: {},
                     onConfirmRemove: { _ in }
                 )
-                .frame(width: 980, height: 470)
+                .frame(width: 960, height: 500)
             }
             try renderToRetinaPNG(manageFramed, to: outDir.appendingPathComponent("manage-profiles.png"))
 

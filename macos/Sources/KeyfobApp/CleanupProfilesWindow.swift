@@ -6,7 +6,7 @@ import Combine
 enum CleanupFilter: String, CaseIterable, Identifiable {
     case unmanaged = "Unmanaged"
     case duplicates = "Duplicates"
-    case all = "All AWS Profiles"
+    case all = "All"
 
     var id: String { rawValue }
 }
@@ -171,7 +171,7 @@ struct CleanupProfilesView: View {
             Divider()
             footerBar
         }
-        .frame(minWidth: 800, minHeight: 460)
+        .frame(minWidth: 820, minHeight: 460)
         .onAppear {
             if vm.report == nil {
                 reloadAudit()
@@ -198,11 +198,12 @@ struct CleanupProfilesView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Clean Up AWS CLI Files")
                     .font(.system(size: 14, weight: .semibold))
-                Text("Remove stale, unmanaged, or duplicate profiles across ~/.aws/config and ~/.aws/credentials. Backups are saved automatically to ~/.keyfob/backups/.")
+                Text("Remove stale, unmanaged, or duplicate profiles across ~/.aws/config and ~/.aws/credentials. Backups are saved to ~/.keyfob/backups/.")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Spacer()
             Button {
                 reloadAudit()
@@ -219,12 +220,12 @@ struct CleanupProfilesView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(.secondary)
                     .font(.system(size: 11.5))
-                TextField("Filter profile, account, or role…", text: $vm.searchText)
+                TextField("Filter profiles…", text: $vm.searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                 if !vm.searchText.isEmpty {
@@ -236,11 +237,11 @@ struct CleanupProfilesView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
             .padding(.vertical, 4)
             .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
-            .frame(minWidth: 185, maxWidth: 240)
+            .frame(minWidth: 155, maxWidth: 220)
 
             Picker("Filter", selection: $vm.filter) {
                 ForEach(CleanupFilter.allCases) { f in
@@ -249,32 +250,31 @@ struct CleanupProfilesView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 265)
+            .frame(width: 215)
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            Button("Duplicates (\(vm.duplicateCount))") {
-                vm.selectDuplicates()
+            Menu("Select") {
+                Button("Duplicates (\(vm.duplicateCount))") {
+                    vm.selectDuplicates()
+                }
+                .disabled(vm.duplicateCount == 0)
+
+                Button("All Unmanaged (\(vm.unmanagedCount))") {
+                    vm.selectUnmanaged()
+                }
+                .disabled(vm.unmanagedCount == 0)
+
+                Divider()
+
+                Button("Clear Selection") {
+                    vm.selectedNames.removeAll()
+                }
+                .disabled(vm.selectedNames.isEmpty)
             }
-            .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(vm.duplicateCount == 0 || vm.isCleaning)
-            .help("Select unmanaged profiles that duplicate a managed account + role")
-
-            Button("All Unmanaged (\(vm.unmanagedCount))") {
-                vm.selectUnmanaged()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(vm.unmanagedCount == 0 || vm.isCleaning)
-            .help("Select all unmanaged profiles (keeps [default] unselected)")
-
-            Button("None") {
-                vm.selectedNames.removeAll()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(vm.selectedNames.isEmpty || vm.isCleaning)
+            .fixedSize()
+            .disabled(vm.isCleaning)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -500,12 +500,13 @@ public class CleanupProfilesWindowController: NSWindowController {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 840, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 520),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.title = "Clean Up AWS CLI Files"
+        window.contentMinSize = NSSize(width: 820, height: 460)
         window.center()
         super.init(window: window)
     }

@@ -128,100 +128,116 @@ struct ManageProfilesView: View {
             Divider()
             footerBar
         }
-        .frame(minWidth: 940, minHeight: 460)
+        .frame(minWidth: 860, minHeight: 480)
     }
 
     private var toolbar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundColor(.secondary)
-                    .font(.system(size: 12))
-                TextField("Filter profile, account ID, or role…", text: $vm.searchText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                if !vm.searchText.isEmpty {
-                    Button { vm.searchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(.secondary)
-                            .font(.system(size: 11))
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("AWS Profiles")
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Text("\(allProfiles.filter(\.enabled).count) of \(allProfiles.count) enabled")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                Menu {
+                    Button("Enable All Filtered (\(filteredProfiles.filter { !$0.enabled }.count))") {
+                        let targets = filteredProfiles.filter { !$0.enabled }.map(\.name)
+                        batchSetEnabled(names: targets, enable: true)
                     }
-                    .buttonStyle(.plain)
+                    .disabled(isRunning || filteredProfiles.allSatisfy(\.enabled))
+
+                    Button("Disable All Filtered (\(filteredProfiles.filter { $0.enabled }.count))") {
+                        let targets = filteredProfiles.filter { $0.enabled }.map(\.name)
+                        batchSetEnabled(names: targets, enable: false)
+                    }
+                    .disabled(isRunning || filteredProfiles.allSatisfy { !$0.enabled })
+                } label: {
+                    Label("Bulk", systemImage: "checklist")
                 }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
-            .frame(minWidth: 210, maxWidth: 280)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(isRunning || filteredProfiles.isEmpty)
 
-            Picker("Filter", selection: $vm.filter) {
-                ForEach(ProfileFilter.allCases) { f in
-                    Text(f.rawValue).tag(f)
+                Button {
+                    onCleanupAWSFiles()
+                } label: {
+                    Label("Clean Up…", systemImage: "wrench.and.screwdriver")
                 }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 230)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(isRunning)
+                .help("Inspect and remove unmanaged or duplicate profiles in ~/.aws/config & ~/.aws/credentials")
 
-            Picker("Sort", selection: $vm.sort) {
-                ForEach(ProfileSort.allCases) { s in
-                    Text("Sort: \(s.rawValue)").tag(s)
+                Button {
+                    onDiscoverAccounts()
+                } label: {
+                    Label("Discover…", systemImage: "sparkles")
                 }
-            }
-            .labelsHidden()
-            .frame(width: 126)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(isRunning)
 
-            Spacer()
-
-            Menu {
-                Button("Enable All Filtered (\(filteredProfiles.filter { !$0.enabled }.count))") {
-                    let targets = filteredProfiles.filter { !$0.enabled }.map(\.name)
-                    batchSetEnabled(names: targets, enable: true)
+                Button {
+                    onAddProfile()
+                } label: {
+                    Label("Add…", systemImage: "plus")
                 }
-                .disabled(isRunning || filteredProfiles.allSatisfy(\.enabled))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(isRunning)
+            }
 
-                Button("Disable All Filtered (\(filteredProfiles.filter { $0.enabled }.count))") {
-                    let targets = filteredProfiles.filter { $0.enabled }.map(\.name)
-                    batchSetEnabled(names: targets, enable: false)
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                        .font(.system(size: 11.5))
+                    TextField("Filter by profile, account ID, or role…", text: $vm.searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                    if !vm.searchText.isEmpty {
+                        Button { vm.searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .disabled(isRunning || filteredProfiles.allSatisfy { !$0.enabled })
-            } label: {
-                Label("Bulk", systemImage: "checklist")
-            }
-            .controlSize(.small)
-            .disabled(isRunning || filteredProfiles.isEmpty)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
+                .frame(minWidth: 200, maxWidth: .infinity)
 
-            Button {
-                onCleanupAWSFiles()
-            } label: {
-                Label("Clean Up…", systemImage: "wrench.and.screwdriver")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isRunning)
-            .help("Inspect and remove unmanaged or duplicate profiles in ~/.aws/config & ~/.aws/credentials")
+                Picker("Filter", selection: $vm.filter) {
+                    ForEach(ProfileFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 245)
 
-            Button {
-                onDiscoverAccounts()
-            } label: {
-                Label("Discover…", systemImage: "sparkles")
+                Picker("Sort", selection: $vm.sort) {
+                    ForEach(ProfileSort.allCases) { s in
+                        Text("Sort: \(s.rawValue)").tag(s)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 128)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isRunning)
-
-            Button {
-                onAddProfile()
-            } label: {
-                Label("Add…", systemImage: "plus")
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(isRunning)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -267,12 +283,12 @@ struct ManageProfilesView: View {
 
     private var tableHeader: some View {
         HStack(spacing: 10) {
-            Text("On").frame(width: 32, alignment: .center)
-            Text("Profile").frame(width: 225, alignment: .leading)
-            Text("Account ID").frame(width: 112, alignment: .leading)
-            Text("Role").frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
-            Text("Status / Expiration").frame(width: 135, alignment: .leading)
-            Text("Actions").frame(width: 148, alignment: .trailing)
+            Text("On").frame(width: 28, alignment: .center)
+            Text("Profile").frame(minWidth: 240, maxWidth: .infinity, alignment: .leading)
+            Text("Account ID").frame(width: 110, alignment: .leading)
+            Text("Role").frame(width: 155, alignment: .leading)
+            Text("Status / Expiration").frame(width: 128, alignment: .leading)
+            Text("Actions").frame(width: 146, alignment: .trailing)
         }
         .font(.system(size: 11, weight: .semibold))
         .foregroundColor(.secondary)
@@ -297,7 +313,7 @@ struct ManageProfilesView: View {
                 .toggleStyle(.checkbox)
                 .labelsHidden()
                 .disabled(isRunning)
-                .frame(width: 32, alignment: .center)
+                .frame(width: 28, alignment: .center)
 
             HStack(spacing: 5) {
                 Text(profile.name)
@@ -313,6 +329,7 @@ struct ManageProfilesView: View {
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Color.yellow.opacity(0.18)))
+                        .fixedSize()
                 }
                 if isQuick {
                     Image(systemName: "bolt.fill")
@@ -321,20 +338,20 @@ struct ManageProfilesView: View {
                         .help("Quick Renew profile")
                 }
             }
-            .frame(width: 225, alignment: .leading)
+            .frame(minWidth: 240, maxWidth: .infinity, alignment: .leading)
 
             Text(profile.accountId)
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundColor(.secondary)
                 .textSelection(.enabled)
-                .frame(width: 112, alignment: .leading)
+                .frame(width: 110, alignment: .leading)
 
             Text(profile.roleName)
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
+                .frame(width: 155, alignment: .leading)
 
             HStack(spacing: 5) {
                 Image(systemName: statusIcon(profile.status))
@@ -345,7 +362,7 @@ struct ManageProfilesView: View {
                     .foregroundColor(profile.enabled ? statusTextColor(profile.status) : .secondary)
                     .lineLimit(1)
             }
-            .frame(width: 135, alignment: .leading)
+            .frame(width: 128, alignment: .leading)
 
             HStack(spacing: 5) {
                 Button {
@@ -415,7 +432,7 @@ struct ManageProfilesView: View {
                 .disabled(isRunning)
                 .help("Remove '\(profile.name)' from accounts.yaml")
             }
-            .frame(width: 148, alignment: .trailing)
+            .frame(width: 146, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -452,12 +469,14 @@ struct ManageProfilesView: View {
             Text("\(enabledCount) of \(allProfiles.count) enabled · \(activeCount) with valid credentials")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
-            Spacer()
+                .fixedSize()
+            Spacer(minLength: 8)
             if let op = backend.activeOperation {
                 ProgressView().controlSize(.mini)
                 Text(op.statusDescription)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
             } else {
                 if let def = backend.currentStatus.defaultProfile {
                     HStack(spacing: 4) {
@@ -467,12 +486,18 @@ struct ManageProfilesView: View {
                         Text("Default: \(def)")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
+                    .frame(maxWidth: 260, alignment: .trailing)
                 }
                 if let quick = effectiveQuick {
-                    Text("Quick Renew: \(quick)")
+                    Text("Quick: \(quick)")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 240, alignment: .trailing)
                 }
             }
         }
@@ -565,12 +590,13 @@ public class ManageProfilesWindowController: NSWindowController {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 520),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.title = "Manage AWS Profiles"
+        window.contentMinSize = NSSize(width: 860, height: 480)
         window.center()
         super.init(window: window)
 

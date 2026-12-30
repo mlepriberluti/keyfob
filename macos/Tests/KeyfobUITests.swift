@@ -28,8 +28,15 @@ private func measureView<V: View>(_ view: V, proposedWidth: CGFloat? = nil) -> N
         hosting.frame = NSRect(x: 0, y: 0, width: w, height: 1000)
     }
     hosting.layoutSubtreeIfNeeded()
-    let size = hosting.fittingSize
-    return size
+    return hosting.fittingSize
+}
+
+/// Measures the true minimum width a SwiftUI view demands (when constrained to a narrow window).
+private func measureMinimumWidth<V: View>(_ view: V, height: CGFloat = 520) -> CGFloat {
+    let constrained = NSHostingView(rootView: view.frame(maxWidth: 400, minHeight: height, maxHeight: height))
+    constrained.frame = NSRect(x: 0, y: 0, width: 400, height: height)
+    constrained.layoutSubtreeIfNeeded()
+    return constrained.fittingSize.width
 }
 
 private func noopPopoverActions() -> PopoverActions {
@@ -236,9 +243,11 @@ enum KeyfobUITests {
             expect(size.height <= 760, "Banner state popover height stays reasonable (got \(size.height))")
         }
 
-        // 7. ManageProfilesView lays out 250 profiles cleanly
+        // 7. ManageProfilesView lays out 250 profiles & long names WITHOUT horizontal overflow
         do {
-            backend.applySyntheticStateForTesting(status: makeSyntheticStatus(profileCount: 250))
+            backend.applySyntheticStateForTesting(
+                status: makeSyntheticStatus(profileCount: 250, longNames: true, defaultIndex: 0)
+            )
             let vm = ManageProfilesViewModel()
             let view = ManageProfilesView(
                 vm: vm,
@@ -246,9 +255,11 @@ enum KeyfobUITests {
                 onDiscoverAccounts: {},
                 onConfirmRemove: { _ in }
             )
-            let size = measureView(view, proposedWidth: 980)
-            expect(size.width >= 940, "ManageProfilesView respects minWidth 940 (got \(size.width))")
-            expect(size.height >= 460, "ManageProfilesView respects minHeight 460 (got \(size.height))")
+            let minW = measureMinimumWidth(view)
+            expect(minW <= 960, "ManageProfilesView minimum width must fit inside 960pt window without edge clipping (got \(minW))")
+            let size = measureView(view, proposedWidth: 960)
+            expect(size.width >= 860, "ManageProfilesView respects minWidth 860 (got \(size.width))")
+            expect(size.height >= 480, "ManageProfilesView respects minHeight 480 (got \(size.height))")
         }
 
         // 8. AddProfileView + candidate builder with 250 roles (10 already added)
@@ -370,11 +381,11 @@ enum KeyfobUITests {
             expect(!vm.selectedNames.contains("default"), "selectUnmanaged never auto-selects default")
             expect(!vm.selectedNames.contains("managed-prod"), "selectUnmanaged never selects managed profiles")
 
-            let size = measureView(
-                CleanupProfilesView(vm: vm, onConfirmCleanup: { _, _, _ in }, onDismiss: {}),
-                proposedWidth: 840
-            )
-            expect(size.width >= 800, "CleanupProfilesView respects minWidth 800 (got \(size.width))")
+            let cleanupView = CleanupProfilesView(vm: vm, onConfirmCleanup: { _, _, _ in }, onDismiss: {})
+            let minW = measureMinimumWidth(cleanupView)
+            expect(minW <= 860, "CleanupProfilesView minimum width must fit inside 860pt window without edge clipping (got \(minW))")
+            let size = measureView(cleanupView, proposedWidth: 860)
+            expect(size.width >= 820, "CleanupProfilesView respects minWidth 820 (got \(size.width))")
             expect(size.height >= 460, "CleanupProfilesView respects minHeight 460 (got \(size.height))")
         }
 
