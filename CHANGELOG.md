@@ -2,7 +2,7 @@
 
 All notable changes to `keyfob` will be documented here.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-30
 
 ### Added
 - Multi-tenant AWS IAM Identity Center support (`tenants:` in `accounts.yaml`, 100% backwards-compatible with single-tenant configs) with `keyfob add-tenant`, `keyfob remove-tenant`, `keyfob set-ca-bundle`, `--tenant` filtering on `renew`/`login`/`discover`/`add-profile`, per-tenant discovery caching, and global or per-tenant `ca_bundle` scoping (inherit global, custom PEM per tenant, or `ca_bundle: false` opt-out).
@@ -10,6 +10,9 @@ All notable changes to `keyfob` will be documented here.
 - `keyfob cleanup` (`--list`, `--duplicates`, `--unmanaged`, `--remove`, `--prune-sso-sessions`, `--dry-run`, `--json`) to inspect and safely clean unmanaged profiles, duplicate account+role profiles, repeated INI sections, empty legacy managed blocks, and orphaned `[sso-session]` sections across `~/.aws/config` and `~/.aws/credentials`, with automatic `0600` backups in `~/.keyfob/backups/`.
 - **Clean Up AWS CLI Files** window in `Keyfob.app` (accessible from Manage Profiles, Settings → Advanced, and the menu-bar right-click menu).
 - `keyfob remove-profile` now also cleans the removed profile's sections from `~/.aws/config` and `~/.aws/credentials`.
+
+### Fixed
+- Eliminated horizontal toolbar clipping in `Manage AWS Profiles` (switched to a two-row action + filter header and flexible Profile column) and `Clean Up AWS CLI Files`, enforced by headless SwiftUI width assertions in CI.
 
 ## [0.1.0] - 2026-12-30
 
