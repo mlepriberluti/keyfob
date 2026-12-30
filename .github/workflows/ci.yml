@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - run: shellcheck macos/build.sh macos/package_dmg.sh macos/install_launch_agent.sh macos/Tests/run_tests.sh
+      - run: shellcheck macos/build.sh macos/package_dmg.sh macos/install_launch_agent.sh macos/Tests/run_tests.sh macos/Tests/capture_screenshots.sh
 
   macos:
     runs-on: macos-latest

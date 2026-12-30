@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 import Combine
 
-private struct DiscoveredProfileItem: Identifiable, Equatable {
+struct DiscoveredProfileItem: Identifiable, Equatable {
     let id: String
     let accountId: String
     let accountName: String
@@ -14,7 +14,7 @@ private struct DiscoveredProfileItem: Identifiable, Equatable {
     let isExisting: Bool
 }
 
-private enum WizardFilter: String, CaseIterable, Identifiable {
+enum WizardFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case selected = "Selected"
     case newOnly = "New"
@@ -22,7 +22,7 @@ private enum WizardFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private final class SetupWizardViewModel: ObservableObject {
+final class SetupWizardViewModel: ObservableObject {
     enum Step {
         case connect
         case selectProfiles
@@ -91,9 +91,67 @@ private final class SetupWizardViewModel: ObservableObject {
                 return !n.isEmpty && n.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
             }
     }
+
+    static func buildItems(
+        from report: DiscoveryReport,
+        existingProfiles: [ProfileInfo],
+        hasExistingConfig: Bool
+    ) -> [DiscoveredProfileItem] {
+        var existingByKey: [String: ProfileInfo] = [:]
+        for existing in existingProfiles {
+            existingByKey["\(existing.accountId)::\(existing.roleName)"] = existing
+        }
+
+        let totalRoles = report.accounts.reduce(0) { $0 + $1.roles.count }
+        let defaultSelectNew = !hasExistingConfig && totalRoles <= 10
+
+        var usedNames: Set<String> = Set(existingByKey.values.map { $0.name.lowercased() })
+        var built: [DiscoveredProfileItem] = []
+
+        for acct in report.accounts {
+            for role in acct.roles {
+                let key = "\(acct.account_id)::\(role.role_name)"
+                if let existing = existingByKey[key] {
+                    built.append(
+                        DiscoveredProfileItem(
+                            id: key,
+                            accountId: acct.account_id,
+                            accountName: acct.account_name,
+                            emailAddress: acct.email_address,
+                            roleName: role.role_name,
+                            profileName: existing.name,
+                            selected: existing.enabled,
+                            isExisting: true
+                        )
+                    )
+                } else {
+                    var candidate = role.suggested_profile
+                    var suffix = 2
+                    while usedNames.contains(candidate.lowercased()) {
+                        candidate = "\(role.suggested_profile)-\(suffix)"
+                        suffix += 1
+                    }
+                    usedNames.insert(candidate.lowercased())
+                    built.append(
+                        DiscoveredProfileItem(
+                            id: key,
+                            accountId: acct.account_id,
+                            accountName: acct.account_name,
+                            emailAddress: acct.email_address,
+                            roleName: role.role_name,
+                            profileName: candidate,
+                            selected: defaultSelectNew,
+                            isExisting: false
+                        )
+                    )
+                }
+            }
+        }
+        return built
+    }
 }
 
-private struct SetupWizardView: View {
+struct SetupWizardView: View {
     @ObservedObject private var backend = KeyfobBackend.shared
     @ObservedObject var vm: SetupWizardViewModel
 
@@ -152,7 +210,7 @@ private struct SetupWizardView: View {
                     .font(.system(size: 14, weight: .semibold))
                 Text(vm.step == .connect
                      ? "Step 1 of 2 · Sign in via your browser to discover accessible accounts automatically."
-                     : "Step 2 of 2 · Pick the profiles you want in \(ConfigManager.shared.configFilePath).")
+                     : "Step 2 of 2 · Pick the profiles you want in \(ConfigManager.shared.displayConfigFilePath).")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
             }
@@ -204,7 +262,7 @@ private struct SetupWizardView: View {
             }
 
             Section("Destination") {
-                LabeledContent("Config file", value: ConfigManager.shared.configFilePath)
+                LabeledContent("Config file", value: ConfigManager.shared.displayConfigFilePath)
                     .font(.system(size: 11))
             }
         }
@@ -489,59 +547,11 @@ private struct SetupWizardView: View {
                 vm.isBusy = false
                 vm.statusNote = ""
                 if let report = report {
-                    var existingByKey: [String: ProfileInfo] = [:]
-                    for existing in backend.currentStatus.profiles {
-                        existingByKey["\(existing.accountId)::\(existing.roleName)"] = existing
-                    }
-
-                    let totalRoles = report.accounts.reduce(0) { $0 + $1.roles.count }
-                    // Avoid selecting 100+ accounts at once: when updating an existing
-                    // config, pre-select only already-configured enabled profiles; on
-                    // first run, pre-select all only when the list is small (<= 10).
-                    let defaultSelectNew = !vm.hasExistingConfig && totalRoles <= 10
-
-                    var usedNames: Set<String> = Set(existingByKey.values.map { $0.name.lowercased() })
-                    var built: [DiscoveredProfileItem] = []
-
-                    for acct in report.accounts {
-                        for role in acct.roles {
-                            let key = "\(acct.account_id)::\(role.role_name)"
-                            if let existing = existingByKey[key] {
-                                built.append(
-                                    DiscoveredProfileItem(
-                                        id: key,
-                                        accountId: acct.account_id,
-                                        accountName: acct.account_name,
-                                        emailAddress: acct.email_address,
-                                        roleName: role.role_name,
-                                        profileName: existing.name,
-                                        selected: existing.enabled,
-                                        isExisting: true
-                                    )
-                                )
-                            } else {
-                                var candidate = role.suggested_profile
-                                var suffix = 2
-                                while usedNames.contains(candidate.lowercased()) {
-                                    candidate = "\(role.suggested_profile)-\(suffix)"
-                                    suffix += 1
-                                }
-                                usedNames.insert(candidate.lowercased())
-                                built.append(
-                                    DiscoveredProfileItem(
-                                        id: key,
-                                        accountId: acct.account_id,
-                                        accountName: acct.account_name,
-                                        emailAddress: acct.email_address,
-                                        roleName: role.role_name,
-                                        profileName: candidate,
-                                        selected: defaultSelectNew,
-                                        isExisting: false
-                                    )
-                                )
-                            }
-                        }
-                    }
+                    let built = SetupWizardViewModel.buildItems(
+                        from: report,
+                        existingProfiles: backend.currentStatus.profiles,
+                        hasExistingConfig: vm.hasExistingConfig
+                    )
                     if let cachedAt = report.cached_at, let dt = AWSParser.shared.parseISO8601Date(cachedAt) {
                         let mins = max(0, Int(Date().timeIntervalSince(dt)) / 60)
                         let ageStr = mins < 1 ? "just now" : (mins < 60 ? "\(mins)m ago" : "\(mins / 60)h ago")

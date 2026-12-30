@@ -3,14 +3,14 @@ import AppKit
 import SwiftUI
 import Combine
 
-private enum AddProfileMode: String, CaseIterable, Identifiable {
+enum AddProfileMode: String, CaseIterable, Identifiable {
     case fromSSO = "From AWS SSO"
     case manual = "Manual Entry"
 
     var id: String { rawValue }
 }
 
-private struct AddCandidateRow: Identifiable, Equatable {
+struct AddCandidateRow: Identifiable, Equatable {
     let id: String
     let accountId: String
     let accountName: String
@@ -20,7 +20,7 @@ private struct AddCandidateRow: Identifiable, Equatable {
     let alreadyAdded: Bool
 }
 
-private final class AddProfileViewModel: ObservableObject {
+final class AddProfileViewModel: ObservableObject {
     @Published var mode: AddProfileMode
 
     // From AWS SSO mode
@@ -53,9 +53,60 @@ private final class AddProfileViewModel: ObservableObject {
     var selectedCandidates: [AddCandidateRow] {
         candidates.filter { $0.selected && !$0.alreadyAdded }
     }
+
+    static func buildCandidates(
+        from report: DiscoveryReport,
+        existingProfiles: [ProfileInfo]
+    ) -> [AddCandidateRow] {
+        var existingByKey: [String: ProfileInfo] = [:]
+        for p in existingProfiles {
+            existingByKey["\(p.accountId)::\(p.roleName)"] = p
+        }
+        var usedNames = Set(existingProfiles.map { $0.name.lowercased() })
+        var rows: [AddCandidateRow] = []
+
+        for acct in report.accounts {
+            for role in acct.roles {
+                let key = "\(acct.account_id)::\(role.role_name)"
+                if let existing = existingByKey[key] {
+                    rows.append(
+                        AddCandidateRow(
+                            id: key,
+                            accountId: acct.account_id,
+                            accountName: acct.account_name,
+                            roleName: role.role_name,
+                            profileName: existing.name,
+                            selected: false,
+                            alreadyAdded: true
+                        )
+                    )
+                } else {
+                    var candidate = role.suggested_profile
+                    var suffix = 2
+                    while usedNames.contains(candidate.lowercased()) {
+                        candidate = "\(role.suggested_profile)-\(suffix)"
+                        suffix += 1
+                    }
+                    usedNames.insert(candidate.lowercased())
+                    rows.append(
+                        AddCandidateRow(
+                            id: key,
+                            accountId: acct.account_id,
+                            accountName: acct.account_name,
+                            roleName: role.role_name,
+                            profileName: candidate,
+                            selected: false,
+                            alreadyAdded: false
+                        )
+                    )
+                }
+            }
+        }
+        return rows
+    }
 }
 
-private struct AddProfileView: View {
+struct AddProfileView: View {
     @ObservedObject private var backend = KeyfobBackend.shared
     @ObservedObject var vm: AddProfileViewModel
 
@@ -129,7 +180,17 @@ private struct AddProfileView: View {
                 Text("Add AWS Profile")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Picker("Mode", selection: $vm.mode) {
+                Picker("Mode", selection: Binding(
+                    get: { vm.mode },
+                    set: { newMode in
+                        vm.mode = newMode
+                        if newMode == .fromSSO && vm.candidates.isEmpty {
+                            loadCandidates(refresh: false)
+                        } else if newMode == .manual {
+                            DispatchQueue.main.async { focusedField = .name }
+                        }
+                    }
+                )) {
                     ForEach(AddProfileMode.allCases) { m in
                         Text(m.rawValue).tag(m)
                     }
@@ -177,13 +238,6 @@ private struct AddProfileView: View {
             if vm.mode == .fromSSO && vm.candidates.isEmpty {
                 loadCandidates(refresh: false)
             } else if vm.mode == .manual {
-                DispatchQueue.main.async { focusedField = .name }
-            }
-        }
-        .onChange(of: vm.mode) { newMode in
-            if newMode == .fromSSO && vm.candidates.isEmpty {
-                loadCandidates(refresh: false)
-            } else if newMode == .manual {
                 DispatchQueue.main.async { focusedField = .name }
             }
         }
@@ -476,51 +530,10 @@ private struct AddProfileView: View {
     }
 
     private func populate(from report: DiscoveryReport) {
-        var existingByKey: [String: ProfileInfo] = [:]
-        for p in backend.currentStatus.profiles {
-            existingByKey["\(p.accountId)::\(p.roleName)"] = p
-        }
-        var usedNames = existingNamesLower
-        var rows: [AddCandidateRow] = []
-
-        for acct in report.accounts {
-            for role in acct.roles {
-                let key = "\(acct.account_id)::\(role.role_name)"
-                if let existing = existingByKey[key] {
-                    rows.append(
-                        AddCandidateRow(
-                            id: key,
-                            accountId: acct.account_id,
-                            accountName: acct.account_name,
-                            roleName: role.role_name,
-                            profileName: existing.name,
-                            selected: false,
-                            alreadyAdded: true
-                        )
-                    )
-                } else {
-                    var candidate = role.suggested_profile
-                    var suffix = 2
-                    while usedNames.contains(candidate.lowercased()) {
-                        candidate = "\(role.suggested_profile)-\(suffix)"
-                        suffix += 1
-                    }
-                    usedNames.insert(candidate.lowercased())
-                    rows.append(
-                        AddCandidateRow(
-                            id: key,
-                            accountId: acct.account_id,
-                            accountName: acct.account_name,
-                            roleName: role.role_name,
-                            profileName: candidate,
-                            selected: false,
-                            alreadyAdded: false
-                        )
-                    )
-                }
-            }
-        }
-
+        let rows = AddProfileViewModel.buildCandidates(
+            from: report,
+            existingProfiles: backend.currentStatus.profiles
+        )
         vm.candidates = rows
         if let cachedAt = report.cached_at, let dt = AWSParser.shared.parseISO8601Date(cachedAt) {
             let mins = max(0, Int(Date().timeIntervalSince(dt)) / 60)

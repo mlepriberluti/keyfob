@@ -111,6 +111,19 @@ public class ConfigManager: ObservableObject {
         FileManager.default.fileExists(atPath: configFilePath)
     }
 
+    public static func abbreviateHomePath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
+    }
+
+    public var displayConfigFilePath: String {
+        Self.abbreviateHomePath(configFilePath)
+    }
+
     /// Mirror of `keyfob.paths.log_dir() / "keyfob.log"`.
     public var cliLogFilePath: String {
         let env = ProcessInfo.processInfo.environment

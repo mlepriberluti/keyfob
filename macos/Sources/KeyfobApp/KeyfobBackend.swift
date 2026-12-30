@@ -63,6 +63,23 @@ public class KeyfobBackend: ObservableObject {
         stopLifecycleObservers()
     }
 
+    /// Inject deterministic in-memory state for headless UI layout tests and visual snapshots.
+    public func applySyntheticStateForTesting(
+        status: StatusData,
+        discoveryReport: DiscoveryReport? = nil,
+        activeOperation: ActiveOperation? = nil,
+        signInRequired: Bool = false,
+        lockContendedSince: Date? = nil,
+        lockHolders: [LockHolder] = []
+    ) {
+        self.currentStatus = status
+        self.lastDiscoveryReport = discoveryReport
+        self.activeOperation = activeOperation
+        self.signInRequired = signInRequired
+        self.lockContendedSince = lockContendedSince
+        self.lockHolders = lockHolders
+    }
+
     // MARK: - Wake & Network Lifecycle
 
     private func startLifecycleObservers() {
@@ -312,9 +329,13 @@ public class KeyfobBackend: ObservableObject {
         guard !isRunningOperation else { return }
         activeOperation = .renewingAll
 
+        let enabledCount = max(1, currentStatus.profiles.filter(\.enabled).count)
+        let adaptiveTimeout = min(600.0, max(ProcessRunner.processTimeout, Double(enabledCount) * 2.0))
+
         ProcessRunner.shared.runKeyfob(
             args: ["--non-interactive", "renew"],
             operationLabel: "renew",
+            timeout: adaptiveTimeout,
             cancellable: true
         ) { [weak self] code, _, _ in
             guard let self = self else { return }
@@ -588,7 +609,7 @@ public class KeyfobBackend: ObservableObject {
         }
     }
 
-    /// Append one or more profiles without overwriting existing entries in accounts.yaml.
+    /// Append one or more profiles atomically without overwriting existing entries in accounts.yaml.
     public func addProfiles(
         _ items: [(name: String, accountId: String, roleName: String)],
         renewAfter: Bool = true,
@@ -598,51 +619,69 @@ public class KeyfobBackend: ObservableObject {
             completion(true, nil)
             return
         }
+        if items.count == 1 {
+            let only = items[0]
+            addNewProfile(
+                name: only.name,
+                accountId: only.accountId,
+                roleName: only.roleName,
+                renewAfter: renewAfter,
+                completion: completion
+            )
+            return
+        }
         guard !isRunningOperation else {
             completion(false, "Another operation is in progress. Try again in a moment.")
             return
         }
 
-        func addNext(index: Int, addedNames: [String]) {
-            if index >= items.count {
-                self.activeOperation = nil
-                if renewAfter, !addedNames.isEmpty {
+        let payload: [[String: Any]] = items.map {
+            [
+                "profile": $0.name,
+                "account_id": $0.accountId,
+                "role_name": $0.roleName,
+                "enabled": true,
+            ]
+        }
+        let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("keyfob-add-\(UUID().uuidString).json")
+        do {
+            let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
+            try jsonData.write(to: tmpURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpURL.path)
+        } catch {
+            completion(false, "Could not serialize profiles: \(error.localizedDescription)")
+            return
+        }
+
+        activeOperation = .updatingProfiles
+        let addedNames = items.map(\.name)
+        let batchAddArgs = ["add-profile", "--profiles-json", tmpURL.path]
+
+        ProcessRunner.shared.runKeyfob(
+            args: batchAddArgs,
+            operationLabel: "add-profile",
+            cancellable: true
+        ) { [weak self] code, _, errorOutput in
+            try? FileManager.default.removeItem(at: tmpURL)
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true {
+                self.clearLockContention()
+                if renewAfter {
                     self.renewProfiles(addedNames)
                 } else {
                     self.refreshStatus()
                 }
                 completion(true, nil)
-                return
-            }
-
-            let entry = items[index]
-            self.activeOperation = .addingProfile(entry.name)
-            let batchAddArgs = [
-                "add-profile",
-                "--name", entry.name,
-                "--account-id", entry.accountId,
-                "--role", entry.roleName,
-            ]
-            ProcessRunner.shared.runKeyfob(
-                args: batchAddArgs,
-                operationLabel: "add-profile",
-                cancellable: true
-            ) { [weak self] code, _, errorOutput in
-                guard let self = self else { return }
-                let exit = KeyfobExit.from(code)
-                if exit?.isSuccess == true {
-                    self.clearLockContention()
-                    addNext(index: index + 1, addedNames: addedNames + [entry.name])
-                } else {
-                    self.activeOperation = nil
-                    self.refreshStatus()
-                    let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
-                    completion(false, detail.isEmpty ? (exit?.describedForLog ?? "code \(code)") : detail)
-                }
+            } else {
+                self.refreshStatus()
+                let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                completion(false, detail.isEmpty ? (exit?.describedForLog ?? "code \(code)") : detail)
             }
         }
-
-        addNext(index: 0, addedNames: [])
     }
 
     public func renewProfiles(_ names: [String]) {
@@ -652,10 +691,12 @@ public class KeyfobBackend: ObservableObject {
             return
         }
         activeOperation = .renewingAll
+        let adaptiveTimeout = min(600.0, max(ProcessRunner.processTimeout, Double(names.count) * 2.0))
         let renewManyArgs = ["--non-interactive", "renew", "--profile"] + names
         ProcessRunner.shared.runKeyfob(
             args: renewManyArgs,
             operationLabel: "renew profiles",
+            timeout: adaptiveTimeout,
             cancellable: true
         ) { [weak self] code, _, _ in
             guard let self = self else { return }

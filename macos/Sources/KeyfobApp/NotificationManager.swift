@@ -8,10 +8,20 @@ public class NotificationManager: NSObject, UNUserNotificationCenterDelegate, Ob
 
     public var onNotificationAction: (() -> Void)?
 
+    private var notificationCenter: UNUserNotificationCenter? {
+        guard Bundle.main.bundleURL.pathExtension == "app",
+              let id = Bundle.main.bundleIdentifier, !id.isEmpty else {
+            return nil
+        }
+        return UNUserNotificationCenter.current()
+    }
+
     private override init() {
         super.init()
-        UNUserNotificationCenter.current().delegate = self
-        requestAuthorization()
+        if let center = notificationCenter {
+            center.delegate = self
+            requestAuthorization()
+        }
     }
 
     @Published public private(set) var isAuthorized = false
@@ -31,7 +41,8 @@ public class NotificationManager: NSObject, UNUserNotificationCenterDelegate, Ob
     }
 
     public func refreshAuthorizationStatus() {
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+        guard let center = notificationCenter else { return }
+        center.getNotificationSettings { [weak self] settings in
             let allowed = settings.authorizationStatus == .authorized
                 || settings.authorizationStatus == .provisional
             DispatchQueue.main.async {
@@ -42,7 +53,8 @@ public class NotificationManager: NSObject, UNUserNotificationCenterDelegate, Ob
     }
 
     public func requestAuthorization() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, error in
+        guard let center = notificationCenter else { return }
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, error in
             if let error = error {
                 ProcessRunner.shared.appendLog("[Notifications] Permission error: \(error.localizedDescription)")
             }
@@ -61,7 +73,10 @@ public class NotificationManager: NSObject, UNUserNotificationCenterDelegate, Ob
         label: String,
         onUndeliverable: (() -> Void)? = nil
     ) {
-        let center = UNUserNotificationCenter.current()
+        guard let center = notificationCenter else {
+            onUndeliverable?()
+            return
+        }
         center.getNotificationSettings { [weak self] settings in
             let allowed = settings.authorizationStatus == .authorized
                 || settings.authorizationStatus == .provisional

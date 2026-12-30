@@ -139,13 +139,30 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
             defaultSubmenu.addItem(noneItem)
             defaultSubmenu.addItem(NSMenuItem.separator())
 
-            for profile in backend.currentStatus.profiles {
+            let maxSubmenuProfiles = 25
+            let sortedProfiles = backend.currentStatus.profiles.sorted { lhs, rhs in
+                if lhs.name == currentDefault { return true }
+                if rhs.name == currentDefault { return false }
+                if lhs.enabled != rhs.enabled { return lhs.enabled }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+            for profile in sortedProfiles.prefix(maxSubmenuProfiles) {
                 let item = NSMenuItem(title: profile.name, action: #selector(onSelectDefaultProfile(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = profile.name
                 item.state = (currentDefault == profile.name) ? .on : .off
                 item.isEnabled = !isRunning
                 defaultSubmenu.addItem(item)
+            }
+            if sortedProfiles.count > maxSubmenuProfiles {
+                defaultSubmenu.addItem(NSMenuItem.separator())
+                let moreItem = NSMenuItem(
+                    title: "More (\(sortedProfiles.count - maxSubmenuProfiles) more in Manage Profiles…)",
+                    action: #selector(onManageProfiles),
+                    keyEquivalent: ""
+                )
+                moreItem.target = self
+                defaultSubmenu.addItem(moreItem)
             }
             defaultMenuItem.submenu = defaultSubmenu
             menu.addItem(defaultMenuItem)

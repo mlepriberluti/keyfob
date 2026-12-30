@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 import Combine
 
-private enum SettingsTab: String, CaseIterable, Identifiable {
+enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General"
     case autoRenew = "Auto-Renew & Alerts"
     case advanced = "Advanced"
@@ -11,12 +11,12 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private final class PreferencesViewModel: ObservableObject {
+final class PreferencesViewModel: ObservableObject {
     @Published var selectedTab: SettingsTab = .general
     @Published var launchAtLoginError: String? = nil
 }
 
-private struct PreferencesView: View {
+struct PreferencesView: View {
     @ObservedObject private var config = ConfigManager.shared
     @ObservedObject private var backend = KeyfobBackend.shared
     @ObservedObject private var notifications = NotificationManager.shared
@@ -210,7 +210,8 @@ private struct PreferencesView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("keyfob CLI executable")
                             .font(.system(size: 12.5, weight: .medium))
-                        Text(resolvedCLI?.displayPath ?? "Not found — install `keyfob` or locate binary")
+                        Text(resolvedCLI.map { ConfigManager.abbreviateHomePath($0.displayPath) }
+                             ?? "Not found — install `keyfob` or locate binary")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(resolvedCLI == nil ? .red : .secondary)
                             .lineLimit(1)
@@ -276,7 +277,7 @@ private struct PreferencesView: View {
 
             Section("About") {
                 LabeledContent("Version", value: config.appVersionString)
-                LabeledContent("Config file", value: config.configFilePath)
+                LabeledContent("Config file", value: config.displayConfigFilePath)
                     .font(.system(size: 11))
             }
         }

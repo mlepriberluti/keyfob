@@ -157,10 +157,14 @@ def build_parser() -> argparse.ArgumentParser:
     disable_p.add_argument("profile", nargs="+", help="Profile(s) to disable")
     _add_tls_args(disable_p, is_subparser=True)
 
-    add_profile_p = subparsers.add_parser("add-profile", help="Add a new profile")
-    add_profile_p.add_argument("--name", required=True, help="Profile name")
-    add_profile_p.add_argument("--account-id", required=True, help="12-digit AWS Account ID")
-    add_profile_p.add_argument("--role", required=True, help="SSO Role Name")
+    add_profile_p = subparsers.add_parser("add-profile", help="Add one or more new profiles")
+    add_profile_p.add_argument("--name", help="Profile name")
+    add_profile_p.add_argument("--account-id", help="12-digit AWS Account ID")
+    add_profile_p.add_argument("--role", help="SSO Role Name")
+    add_profile_p.add_argument(
+        "--profiles-json",
+        help="Path to a JSON file containing profile objects to append atomically",
+    )
     _add_tls_args(add_profile_p, is_subparser=True)
 
     remove_profile_p = subparsers.add_parser("remove-profile", help="Remove a profile from accounts.yaml")
@@ -411,33 +415,81 @@ def _cmd_init(ctx: Context) -> ExitCode:
 
 
 def _cmd_add_profile(ctx: Context) -> ExitCode:
-    name = ctx.args.name
-    account_id = ctx.args.account_id
-    role = ctx.args.role
-
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", name):
-        raise KeyfobError("Invalid profile name.", ExitCode.USAGE_ERROR)
-    if not re.match(r"^[0-9]{12}$", account_id):
-        raise KeyfobError("Invalid account ID: must be exactly 12 digits.", ExitCode.USAGE_ERROR)
-    if not re.match(r"^[A-Za-z0-9+=,.@_-]{1,64}$", role):
-        raise KeyfobError("Invalid role name.", ExitCode.USAGE_ERROR)
-
-    profiles = ctx.config.raw_data.setdefault("profiles", [])
-    if any(p.get("profile") == name for p in profiles):
-        raise KeyfobError(f"Profile {name} already exists.", ExitCode.USAGE_ERROR)
-
     from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
-    profiles.append(
-        {
-            "profile": name,
-            "account_id": DoubleQuotedScalarString(account_id),
-            "role_name": role,
-            "enabled": True,
-        }
-    )
+    batch_path = getattr(ctx.args, "profiles_json", None)
+    entries: list[dict] = []
+
+    if batch_path:
+        try:
+            raw = json.loads(Path(batch_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise KeyfobError(f"Could not read --profiles-json: {e}", ExitCode.USAGE_ERROR) from e
+        if not isinstance(raw, list) or not raw:
+            raise KeyfobError(
+                "--profiles-json must contain a non-empty JSON list of profiles.",
+                ExitCode.USAGE_ERROR,
+            )
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise KeyfobError(
+                    f"--profiles-json[{idx}] must be an object.", ExitCode.USAGE_ERROR
+                )
+            entries.append(
+                {
+                    "name": str(item.get("profile") or item.get("name") or "").strip(),
+                    "account_id": str(item.get("account_id") or "").strip(),
+                    "role": str(item.get("role_name") or item.get("role") or "").strip(),
+                    "enabled": bool(item.get("enabled", True)),
+                }
+            )
+    else:
+        name = (ctx.args.name or "").strip()
+        account_id = (ctx.args.account_id or "").strip()
+        role = (ctx.args.role or "").strip()
+        if not (name and account_id and role):
+            raise KeyfobError(
+                "Specify --name, --account-id, and --role (or pass --profiles-json).",
+                ExitCode.USAGE_ERROR,
+            )
+        entries.append({"name": name, "account_id": account_id, "role": role, "enabled": True})
+
+    profiles = ctx.config.raw_data.setdefault("profiles", [])
+    existing_names = {p.get("profile") for p in profiles}
+    batch_names: set[str] = set()
+
+    for entry in entries:
+        name = entry["name"]
+        account_id = entry["account_id"]
+        role = entry["role"]
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", name):
+            raise KeyfobError(f"Invalid profile name: {name!r}.", ExitCode.USAGE_ERROR)
+        if not re.match(r"^[0-9]{12}$", account_id):
+            raise KeyfobError(
+                f"Invalid account ID for '{name}': must be exactly 12 digits.",
+                ExitCode.USAGE_ERROR,
+            )
+        if not re.match(r"^[A-Za-z0-9+=,.@_-]{1,64}$", role):
+            raise KeyfobError(f"Invalid role name for '{name}'.", ExitCode.USAGE_ERROR)
+        if name in existing_names or name in batch_names:
+            raise KeyfobError(f"Profile {name} already exists.", ExitCode.USAGE_ERROR)
+        batch_names.add(name)
+
+    for entry in entries:
+        profiles.append(
+            {
+                "profile": entry["name"],
+                "account_id": DoubleQuotedScalarString(entry["account_id"]),
+                "role_name": entry["role"],
+                "enabled": entry["enabled"],
+            }
+        )
+
     ctx.config.save()
-    log.info("Added profile %s.", name)
+    if len(entries) == 1:
+        log.info("Added profile %s.", entries[0]["name"])
+    else:
+        log.info("Added %d profiles.", len(entries))
     return ExitCode.SUCCESS
 
 

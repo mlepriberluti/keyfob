@@ -5,6 +5,7 @@ import Combine
 
 public final class PopoverViewModel: ObservableObject {
     @Published public var showDisabledProfiles: Bool = false
+    @Published public var searchText: String = ""
     @Published public var copiedProfileName: String? = nil
     @Published public var copiedStartURL: Bool = false
 
@@ -45,8 +46,27 @@ public struct PopoverView: View {
             && (status.needsBrowserLogin || backend.signInRequired)
     }
 
-    private var displayedProfiles: [ProfileInfo] {
+    /// Up to this many profiles render without a scrollbar (fits even 13" MacBooks cleanly).
+    /// Above this count, an inline search field and bounded ScrollView take over.
+    public static let inlineScrollThreshold = 10
+
+    private var baseDisplayedProfiles: [ProfileInfo] {
         vm.showDisabledProfiles ? status.profiles : status.profiles.filter { $0.enabled }
+    }
+
+    private var showInlineSearch: Bool {
+        status.profiles.count > Self.inlineScrollThreshold
+    }
+
+    private var displayedProfiles: [ProfileInfo] {
+        let base = baseDisplayedProfiles
+        let q = vm.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard showInlineSearch, !q.isEmpty else { return base }
+        return base.filter { p in
+            p.name.lowercased().contains(q)
+                || p.accountId.lowercased().contains(q)
+                || p.roleName.lowercased().contains(q)
+        }
     }
 
     private var effectiveQuickProfile: String? {
@@ -544,6 +564,32 @@ public struct PopoverView: View {
                 .controlSize(.mini)
             }
 
+            if showInlineSearch {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                        .font(.system(size: 11))
+                    TextField("Filter \(baseDisplayedProfiles.count) profiles…", text: $vm.searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                    if !vm.searchText.isEmpty {
+                        Text("\(displayedProfiles.count)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        Button { vm.searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                                .font(.system(size: 10.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
+            }
+
             if status.profiles.isEmpty {
                 VStack(spacing: 6) {
                     Text(status.isKnown ? "No profiles configured yet." : "Loading profiles...")
@@ -560,14 +606,20 @@ public struct PopoverView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
-            } else if displayedProfiles.isEmpty {
+            } else if baseDisplayedProfiles.isEmpty {
                 Text("All \(status.profiles.count) profiles are disabled.")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 10)
-            } else if displayedProfiles.count <= 12 {
-                // Render without a scrollbar for typical profile lists (up to 12).
+            } else if displayedProfiles.isEmpty {
+                Text("No profiles match \"\(vm.searchText)\".")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 10)
+            } else if !showInlineSearch {
+                // Render without a scrollbar for typical profile lists (up to 10).
                 VStack(spacing: 3) {
                     ForEach(displayedProfiles) { profile in
                         profileRow(profile)
@@ -581,7 +633,7 @@ public struct PopoverView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 460)
+                .frame(height: min(380, max(52, CGFloat(displayedProfiles.count) * 48)))
             }
         }
     }

@@ -13,7 +13,26 @@ That is mainly useful when you work across several AWS accounts and still use ol
 It comes in two parts:
 
 - **`keyfob` (Python CLI — macOS, Linux, Windows):** Holds all the logic, locking, TLS handling, and file writes.
-- **`Keyfob.app` (macOS 13+ menu-bar app):** A thin Swift/SwiftUI wrapper around the CLI with a menu-bar popover, automatic background renewal, account discovery wizard, profile manager, diagnostics view, and log viewer.
+- **`Keyfob.app` (macOS 13+ menu-bar app):** A thin Swift/SwiftUI wrapper around the CLI with a menu-bar popover, automatic background renewal, one-click AWS `[default]` switching, cached SSO account picker, profile manager, diagnostics view, and log viewer.
+
+## Screenshots
+
+*(Rendered with synthetic example accounts.)*
+
+<p align="center">
+  <img src="docs/screenshots/popover.png" alt="Keyfob menu-bar popover" width="380" />
+</p>
+
+<details>
+<summary>More screenshots (Manage Profiles &amp; Cached SSO Account Picker)</summary>
+<br />
+<p align="center">
+  <img src="docs/screenshots/manage-profiles.png" alt="Manage AWS Profiles window" width="760" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/add-profile.png" alt="Add AWS Profile from cached SSO accounts" width="560" />
+</p>
+</details>
 
 ## Install the CLI
 
@@ -74,7 +93,7 @@ keyfob status
 | `keyfob set-default <profile>` / `keyfob set-default --clear` | Mirror a profile's credentials into AWS `[default]` (or stop managing `[default]`) |
 | `keyfob login` | Force an interactive browser SSO login |
 | `keyfob enable A B` / `keyfob disable A B` | Enable or disable profiles in `accounts.yaml` |
-| `keyfob add-profile --name N --account-id ID --role R` | Add a profile to `accounts.yaml` |
+| `keyfob add-profile --name N --account-id ID --role R` | Add a profile (or batch-append with `--profiles-json FILE`) to `accounts.yaml` |
 | `keyfob remove-profile A [B ...]` | Remove profile(s) from `accounts.yaml` |
 | `keyfob get-credentials --profile A` | Emit JSON for AWS `credential_process` |
 | `keyfob reset [--yes]` | Clear local credentials, backups, discovery cache, and SSO token caches |
@@ -144,12 +163,12 @@ Builds default to ad-hoc signing (`codesign -s -`), since this personal project 
 .venv/bin/python -m pytest --cov=keyfob
 .venv/bin/ruff check .
 
-# macOS universal build & Swift unit tests
+# macOS universal build, unit tests, and headless SwiftUI layout & scale tests
 ./macos/build.sh
 ./macos/Tests/run_tests.sh
 ```
 
-The Python test suite is hermetic and isolates `HOME`, `~/.aws`, `~/.config/keyfob`, and `~/.keyfob`.
+The Python test suite is hermetic (isolating `HOME`, `~/.aws`, `~/.config/keyfob`, and `~/.keyfob`) and includes scale tests for 250–300+ profiles. `./macos/Tests/run_tests.sh` runs both unit checks and headless AppKit/SwiftUI layout tests (including 250-profile bounds and 64-character name truncation checks) without requiring full Xcode.
 
 ## License
 

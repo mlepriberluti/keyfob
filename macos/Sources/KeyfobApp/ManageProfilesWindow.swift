@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 import Combine
 
-private enum ProfileFilter: String, CaseIterable, Identifiable {
+enum ProfileFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case enabled = "Enabled"
     case attention = "Expiring / Missing"
@@ -11,7 +11,7 @@ private enum ProfileFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private enum ProfileSort: String, CaseIterable, Identifiable {
+enum ProfileSort: String, CaseIterable, Identifiable {
     case name = "Name"
     case status = "Status"
     case accountId = "Account ID"
@@ -19,7 +19,7 @@ private enum ProfileSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private final class ManageProfilesViewModel: ObservableObject {
+final class ManageProfilesViewModel: ObservableObject {
     @Published var searchText: String = ""
     @Published var filter: ProfileFilter = .all
     @Published var sort: ProfileSort = .name
@@ -28,7 +28,7 @@ private final class ManageProfilesViewModel: ObservableObject {
     @Published var copiedProfileName: String? = nil
 }
 
-private struct ManageProfilesView: View {
+struct ManageProfilesView: View {
     @ObservedObject private var backend = KeyfobBackend.shared
     @ObservedObject private var config = ConfigManager.shared
     @ObservedObject var vm: ManageProfilesViewModel
@@ -134,7 +134,7 @@ private struct ManageProfilesView: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(.secondary)
                     .font(.system(size: 12))
-                TextField("Filter by profile, account ID, or role…", text: $vm.searchText)
+                TextField("Filter profile, account ID, or role…", text: $vm.searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                 if !vm.searchText.isEmpty {
