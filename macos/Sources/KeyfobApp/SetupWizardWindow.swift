@@ -22,15 +22,39 @@ enum WizardFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum SetupWizardMode {
+    case initialOrReconfigure
+    case addTenant
+}
+
+enum CABundleChoice: String, CaseIterable, Identifiable {
+    case inherit = "Inherit global setting"
+    case custom = "Custom CA bundle PEM"
+    case none = "Standard public roots only"
+
+    var id: String { rawValue }
+
+    var cliMode: String {
+        switch self {
+        case .inherit: return "inherit"
+        case .custom: return "custom"
+        case .none: return "none"
+        }
+    }
+}
+
 final class SetupWizardViewModel: ObservableObject {
     enum Step {
         case connect
         case selectProfiles
     }
 
+    let mode: SetupWizardMode
     @Published var step: Step = .connect
+    @Published var tenantName: String = ""
     @Published var startUrl: String = ""
     @Published var region: String = "eu-west-1"
+    @Published var caBundleChoice: CABundleChoice = .inherit
     @Published var caBundlePath: String = ""
     @Published var searchText: String = ""
     @Published var filter: WizardFilter = .all
@@ -48,10 +72,27 @@ final class SetupWizardViewModel: ObservableObject {
         "ap-southeast-1", "ap-southeast-2", "ap-northeast-1",
     ]
 
-    init(initialStartUrl: String? = nil, initialRegion: String? = nil, hasExistingConfig: Bool = false) {
+    init(
+        mode: SetupWizardMode = .initialOrReconfigure,
+        initialStartUrl: String? = nil,
+        initialRegion: String? = nil,
+        hasExistingConfig: Bool = false
+    ) {
+        self.mode = mode
         self.hasExistingConfig = hasExistingConfig
         if let u = initialStartUrl, !u.isEmpty { self.startUrl = u }
         if let r = initialRegion, !r.isEmpty { self.region = r }
+    }
+
+    var trimmedTenantName: String {
+        tenantName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isTenantNameValid: Bool {
+        guard mode == .addTenant else { return true }
+        let n = trimmedTenantName
+        guard !n.isEmpty, n.count <= 64 else { return false }
+        return n.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) != nil
     }
 
     var trimmedStartUrl: String {
@@ -79,11 +120,20 @@ final class SetupWizardViewModel: ObservableObject {
     }
 
     var canDiscover: Bool {
-        !isBusy && trimmedStartUrl.hasPrefix("https://") && !trimmedRegion.isEmpty
+        !isBusy && isTenantNameValid && trimmedStartUrl.hasPrefix("https://") && !trimmedRegion.isEmpty
     }
 
     var canSave: Bool {
-        !isBusy
+        if mode == .addTenant {
+            return !isBusy
+                && isTenantNameValid
+                && duplicateSelectedNames.isEmpty
+                && selectedItems.allSatisfy {
+                    let n = $0.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return !n.isEmpty && n.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+                }
+        }
+        return !isBusy
             && !selectedItems.isEmpty
             && duplicateSelectedNames.isEmpty
             && selectedItems.allSatisfy {
@@ -206,10 +256,14 @@ struct SetupWizardView: View {
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundColor(.accentColor)
             VStack(alignment: .leading, spacing: 2) {
-                Text(vm.step == .connect ? "Connect AWS IAM Identity Center" : "Choose Accounts & Roles")
+                Text(vm.step == .connect
+                     ? (vm.mode == .addTenant ? "Add Another AWS SSO Tenant" : "Connect AWS IAM Identity Center")
+                     : "Choose Accounts & Roles")
                     .font(.system(size: 14, weight: .semibold))
                 Text(vm.step == .connect
-                     ? "Step 1 of 2 · Sign in via your browser to discover accessible accounts automatically."
+                     ? (vm.mode == .addTenant
+                        ? "Step 1 of 2 · Existing tenants and profiles in \(ConfigManager.shared.displayConfigFilePath) will be preserved."
+                        : "Step 1 of 2 · Sign in via your browser to discover accessible accounts automatically.")
                      : "Step 2 of 2 · Pick the profiles you want in \(ConfigManager.shared.displayConfigFilePath).")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
@@ -226,6 +280,15 @@ struct SetupWizardView: View {
     private var connectStep: some View {
         Form {
             Section("IAM Identity Center") {
+                if vm.mode == .addTenant {
+                    TextField(
+                        "Tenant Name",
+                        text: $vm.tenantName,
+                        prompt: Text("e.g. personal, sandbox, client-b")
+                    )
+                    .disabled(vm.isBusy)
+                }
+
                 TextField(
                     "SSO Start URL",
                     text: $vm.startUrl,
@@ -246,17 +309,30 @@ struct SetupWizardView: View {
                 }
             }
 
-            Section("Corporate TLS Proxy (Optional)") {
-                HStack {
-                    TextField("CA Bundle PEM", text: $vm.caBundlePath, prompt: Text("Optional path to root CA .pem"))
-                        .disabled(vm.isBusy)
-                    Button("Browse…") {
-                        onBrowseCABundle()
+            Section("TLS / Corporate CA Bundle (Optional)") {
+                if vm.mode == .addTenant {
+                    Picker("CA Bundle Scope", selection: $vm.caBundleChoice) {
+                        ForEach(CABundleChoice.allCases) { choice in
+                            Text(choice.rawValue).tag(choice)
+                        }
                     }
-                    .controlSize(.small)
                     .disabled(vm.isBusy)
                 }
-                Text("Leave blank unless your network intercepts TLS with a custom root certificate.")
+
+                if vm.mode == .initialOrReconfigure || vm.caBundleChoice == .custom {
+                    HStack {
+                        TextField("CA Bundle PEM", text: $vm.caBundlePath, prompt: Text("Optional path to root CA .pem"))
+                            .disabled(vm.isBusy)
+                        Button("Browse…") {
+                            onBrowseCABundle()
+                        }
+                        .controlSize(.small)
+                        .disabled(vm.isBusy)
+                    }
+                }
+                Text(vm.mode == .addTenant
+                     ? "Choose whether this tenant inherits your global CA bundle, uses its own PEM, or uses standard public roots directly."
+                     : "Leave blank unless your network intercepts TLS with a custom root certificate.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -515,7 +591,10 @@ struct SetupWizardView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!vm.canDiscover || backend.isRunningOperation)
             } else {
-                Button("Save \(vm.selectedItems.count) Profile\(vm.selectedItems.count == 1 ? "" : "s")") {
+                let saveTitle = vm.mode == .addTenant
+                    ? "Add Tenant '\(vm.trimmedTenantName)' (\(vm.selectedItems.count) Profile\(vm.selectedItems.count == 1 ? "" : "s"))"
+                    : "Save \(vm.selectedItems.count) Profile\(vm.selectedItems.count == 1 ? "" : "s")"
+                Button(saveTitle) {
                     saveSelection()
                 }
                 .buttonStyle(.borderedProminent)
@@ -537,10 +616,14 @@ struct SetupWizardView: View {
             ? "Refreshing accounts and roles live from AWS..."
             : "Loading AWS SSO accounts and roles..."
 
+        let discoverCA: String? = (vm.mode == .addTenant && vm.caBundleChoice != .custom) ? nil : vm.caBundlePath
+        let discoverNoCA = (vm.mode == .addTenant && vm.caBundleChoice == .none)
+
         backend.discoverAccounts(
             startUrl: vm.trimmedStartUrl,
             region: vm.trimmedRegion,
-            caBundle: vm.caBundlePath,
+            caBundle: discoverCA,
+            noCABundle: discoverNoCA,
             refresh: refresh
         ) { report, err in
             DispatchQueue.main.async {
@@ -549,8 +632,8 @@ struct SetupWizardView: View {
                 if let report = report {
                     let built = SetupWizardViewModel.buildItems(
                         from: report,
-                        existingProfiles: backend.currentStatus.profiles,
-                        hasExistingConfig: vm.hasExistingConfig
+                        existingProfiles: vm.mode == .addTenant ? [] : backend.currentStatus.profiles,
+                        hasExistingConfig: vm.mode == .addTenant ? false : vm.hasExistingConfig
                     )
                     if let cachedAt = report.cached_at, let dt = AWSParser.shared.parseISO8601Date(cachedAt) {
                         let mins = max(0, Int(Date().timeIntervalSince(dt)) / 60)
@@ -580,6 +663,29 @@ struct SetupWizardView: View {
                 "role_name": item.roleName,
                 "enabled": true,
             ]
+        }
+
+        if vm.mode == .addTenant {
+            backend.addTenant(
+                name: vm.trimmedTenantName,
+                startUrl: vm.trimmedStartUrl,
+                region: vm.trimmedRegion,
+                caBundleMode: vm.caBundleChoice.cliMode,
+                caBundlePath: vm.caBundleChoice == .custom ? vm.caBundlePath : nil,
+                profiles: payload,
+                renewAfter: vm.renewAfterSave
+            ) { success, err in
+                DispatchQueue.main.async {
+                    vm.isBusy = false
+                    vm.statusNote = ""
+                    if success {
+                        onDismiss()
+                    } else {
+                        vm.errorMessage = err ?? "Could not add tenant."
+                    }
+                }
+            }
+            return
         }
 
         backend.saveInitialConfig(
@@ -625,17 +731,32 @@ public class SetupWizardWindowController: NSWindowController {
     public func showWizard() {
         let status = KeyfobBackend.shared.currentStatus
         let vm = SetupWizardViewModel(
+            mode: .initialOrReconfigure,
             initialStartUrl: status.ssoStartUrl,
             initialRegion: status.ssoRegion,
             hasExistingConfig: ConfigManager.shared.configFileExists && !status.profiles.isEmpty
         )
-        currentVM = vm
+        presentWizard(vm: vm, title: "Keyfob Setup & Account Discovery")
+    }
 
+    public func showAddTenantWizard() {
+        let vm = SetupWizardViewModel(
+            mode: .addTenant,
+            initialStartUrl: nil,
+            initialRegion: "eu-west-1",
+            hasExistingConfig: false
+        )
+        presentWizard(vm: vm, title: "Add AWS SSO Tenant")
+    }
+
+    private func presentWizard(vm: SetupWizardViewModel, title: String) {
+        currentVM = vm
         let hosting = NSHostingController(rootView: SetupWizardView(
             vm: vm,
             onDismiss: { [weak self] in self?.window?.close() },
             onBrowseCABundle: { [weak self] in self?.browseCABundle() }
         ))
+        window?.title = title
         window?.contentViewController = hosting
         window?.center()
         showWindow(nil)

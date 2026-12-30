@@ -24,6 +24,12 @@ public class KeyfobBackend: ObservableObject {
     @Published public private(set) var lastDoctorError: String? = nil
     @Published public private(set) var lastDoctorRunAt: Date? = nil
     @Published public private(set) var lastDiscoveryReport: DiscoveryReport? = nil
+    @Published public private(set) var lastDiscoveryReportsByKey: [String: DiscoveryReport] = [:]
+
+    public func cachedDiscoveryReport(startUrl: String, region: String) -> DiscoveryReport? {
+        let key = "\(startUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/")))|\(region)"
+        return lastDiscoveryReportsByKey[key]
+    }
 
     private var lockContentionGeneration: Int = 0
     private var pollTimer: Timer?
@@ -181,7 +187,7 @@ public class KeyfobBackend: ObservableObject {
 
             self.currentStatus = newStatus
 
-            if newStatus.ssoStatus == .active || newStatus.ssoStatus == .warning {
+            if !newStatus.needsBrowserLogin {
                 self.signInRequired = false
                 NotificationManager.shared.resetSignInEscalation()
             }
@@ -217,40 +223,85 @@ public class KeyfobBackend: ObservableObject {
         var shouldRenew = false
         var reason = ""
 
-        if currentStatus.ssoStatus == .expired || currentStatus.ssoStatus == .missing {
-            guard currentStatus.ssoRefreshable, !signInRequired else {
+        if !currentStatus.tenants.isEmpty {
+            let blockedTenants = Set(currentStatus.tenantsNeedingLogin.map(\.name))
+            if !blockedTenants.isEmpty {
                 if ConfigManager.shared.notifyOnSSOExpiry {
                     if lastSSONotificationTime == nil || now.timeIntervalSince(lastSSONotificationTime!) > 14400 {
-                        NotificationManager.shared.notifySSOLoginRequired(reason: "AWS SSO session has expired.")
+                        let names = blockedTenants.sorted().joined(separator: ", ")
+                        let msg = currentStatus.isMultiTenant
+                            ? "AWS SSO session expired for: \(names)."
+                            : "AWS SSO session has expired."
+                        NotificationManager.shared.notifySSOLoginRequired(reason: msg)
                         lastSSONotificationTime = now
                     }
                 }
-                return
+                if !currentStatus.hasAnyValidOrRefreshableTenant {
+                    return
+                }
+            } else {
+                lastSSONotificationTime = nil
             }
-            guard ssoRenewCooldownElapsed(now) else { return }
-            shouldRenew = true
-            reason = "SSO session expired but holds a refresh token; renewing silently."
-            lastSSODrivenRenew = now
+
+            for t in currentStatus.tenants where !shouldRenew {
+                if (t.status == .expired || t.status == .missing),
+                   t.refreshable,
+                   !signInRequired,
+                   ssoRenewCooldownElapsed(now) {
+                    shouldRenew = true
+                    reason = "SSO session (\(t.name)) expired but holds a refresh token; renewing silently."
+                    lastSSODrivenRenew = now
+                    break
+                }
+                if t.refreshable,
+                   let exp = t.expiresAt,
+                   exp.timeIntervalSince(now) < Self.ssoRenewLeadSeconds,
+                   ssoRenewCooldownElapsed(now) {
+                    shouldRenew = true
+                    reason = "SSO session (\(t.name)) expires in "
+                        + "\(AWSParser.shared.formatTimeRemaining(expiry: exp, now: now)); "
+                        + "renewing while still valid."
+                    lastSSODrivenRenew = now
+                    break
+                }
+            }
+        } else {
+            if currentStatus.ssoStatus == .expired || currentStatus.ssoStatus == .missing {
+                guard currentStatus.ssoRefreshable, !signInRequired else {
+                    if ConfigManager.shared.notifyOnSSOExpiry {
+                        if lastSSONotificationTime == nil || now.timeIntervalSince(lastSSONotificationTime!) > 14400 {
+                            NotificationManager.shared.notifySSOLoginRequired(reason: "AWS SSO session has expired.")
+                            lastSSONotificationTime = now
+                        }
+                    }
+                    return
+                }
+                guard ssoRenewCooldownElapsed(now) else { return }
+                shouldRenew = true
+                reason = "SSO session expired but holds a refresh token; renewing silently."
+                lastSSODrivenRenew = now
+            }
+
+            if currentStatus.ssoStatus == .active || currentStatus.ssoStatus == .warning {
+                lastSSONotificationTime = nil
+            }
+
+            if !shouldRenew,
+               currentStatus.ssoRefreshable,
+               let ssoExpiry = currentStatus.ssoExpiresAt,
+               ssoExpiry.timeIntervalSince(now) < Self.ssoRenewLeadSeconds,
+               ssoRenewCooldownElapsed(now) {
+                shouldRenew = true
+                reason = "SSO session expires in "
+                    + "\(AWSParser.shared.formatTimeRemaining(expiry: ssoExpiry, now: now)); "
+                    + "renewing while it is still valid."
+                lastSSODrivenRenew = now
+            }
         }
 
-        if currentStatus.ssoStatus == .active || currentStatus.ssoStatus == .warning {
-            lastSSONotificationTime = nil
-        }
-
-        if !shouldRenew,
-           currentStatus.ssoRefreshable,
-           let ssoExpiry = currentStatus.ssoExpiresAt,
-           ssoExpiry.timeIntervalSince(now) < Self.ssoRenewLeadSeconds,
-           ssoRenewCooldownElapsed(now) {
-            shouldRenew = true
-            reason = "SSO session expires in "
-                + "\(AWSParser.shared.formatTimeRemaining(expiry: ssoExpiry, now: now)); "
-                + "renewing while it is still valid."
-            lastSSODrivenRenew = now
-        }
-
+        let blockedTenants = Set(currentStatus.tenantsNeedingLogin.map(\.name))
         let thresholdSecs = Double(ConfigManager.shared.autoRenewThresholdMinutes * 60)
-        for p in currentStatus.profiles where p.enabled && !shouldRenew {
+        for p in currentStatus.profiles where p.enabled && !blockedTenants.contains(p.tenant) && !shouldRenew {
             if let expDate = p.expirationDate {
                 if expDate.timeIntervalSince(now) < thresholdSecs {
                     shouldRenew = true
@@ -406,6 +457,7 @@ public class KeyfobBackend: ObservableObject {
                 self.clearLockContention()
                 self.resetBackoff()
                 self.lastDiscoveryReport = nil
+                self.lastDiscoveryReportsByKey.removeAll()
                 ProcessRunner.shared.appendLog("Local credentials cleared.")
             } else {
                 let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
@@ -460,8 +512,33 @@ public class KeyfobBackend: ObservableObject {
         }
     }
 
-    public func triggerSSOBrowserLogin() {
+    public func triggerSSOBrowserLogin(tenant: String? = nil) {
         guard !isRunningOperation else { return }
+        if let tenant = tenant, !tenant.isEmpty {
+            activeOperation = .signingInTenant(tenant)
+            let loginTenantArgs = ["login", "--tenant", tenant]
+            ProcessRunner.shared.runKeyfob(
+                args: loginTenantArgs,
+                operationLabel: "sign in (\(tenant))",
+                timeout: ProcessRunner.interactiveTimeout,
+                cancellable: true
+            ) { [weak self] code, _, _ in
+                guard let self = self else { return }
+                self.activeOperation = nil
+
+                if KeyfobExit.from(code)?.isSuccess == true {
+                    self.resetBackoff()
+                    self.signInRequired = false
+                    self.clearLockContention()
+                    self.renewTenant(tenant)
+                } else {
+                    self.handleFailure(KeyfobExit.from(code), code: code, context: "Sign in (\(tenant))", isAuto: false)
+                    self.refreshStatus()
+                }
+            }
+            return
+        }
+
         activeOperation = .signingIn
 
         ProcessRunner.shared.runKeyfob(
@@ -485,10 +562,38 @@ public class KeyfobBackend: ObservableObject {
         }
     }
 
+    public func renewTenant(_ tenantName: String) {
+        guard !isRunningOperation else { return }
+        activeOperation = .renewingAll
+        let enabledCount = max(1, currentStatus.profiles.filter { $0.enabled && $0.tenant == tenantName }.count)
+        let adaptiveTimeout = min(600.0, max(ProcessRunner.processTimeout, Double(enabledCount) * 2.0))
+        let renewTenantArgs = ["--non-interactive", "renew", "--tenant", tenantName]
+        ProcessRunner.shared.runKeyfob(
+            args: renewTenantArgs,
+            operationLabel: "renew \(tenantName)",
+            timeout: adaptiveTimeout,
+            cancellable: true
+        ) { [weak self] code, _, _ in
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true {
+                self.resetBackoff()
+                self.clearLockContention()
+                self.refreshStatus()
+            } else {
+                self.handleFailure(exit, code: code, context: "Renew '\(tenantName)'", isAuto: false)
+                self.refreshStatus()
+            }
+        }
+    }
+
     public func addNewProfile(
         name: String,
         accountId: String,
         roleName: String,
+        tenant: String? = nil,
         renewAfter: Bool = false,
         completion: @escaping (Bool, String?) -> Void
     ) {
@@ -498,7 +603,10 @@ public class KeyfobBackend: ObservableObject {
         }
         activeOperation = .addingProfile(name)
 
-        let addArgs = ["add-profile", "--name", name, "--account-id", accountId, "--role", roleName]
+        var addArgs = ["add-profile", "--name", name, "--account-id", accountId, "--role", roleName]
+        if let tenant = tenant, !tenant.isEmpty {
+            addArgs.append(contentsOf: ["--tenant", tenant])
+        }
         ProcessRunner.shared.runKeyfob(
             args: addArgs,
             operationLabel: "add-profile",
@@ -612,6 +720,7 @@ public class KeyfobBackend: ObservableObject {
     /// Append one or more profiles atomically without overwriting existing entries in accounts.yaml.
     public func addProfiles(
         _ items: [(name: String, accountId: String, roleName: String)],
+        tenant: String? = nil,
         renewAfter: Bool = true,
         completion: @escaping (Bool, String?) -> Void
     ) {
@@ -625,6 +734,7 @@ public class KeyfobBackend: ObservableObject {
                 name: only.name,
                 accountId: only.accountId,
                 roleName: only.roleName,
+                tenant: tenant,
                 renewAfter: renewAfter,
                 completion: completion
             )
@@ -635,13 +745,17 @@ public class KeyfobBackend: ObservableObject {
             return
         }
 
-        let payload: [[String: Any]] = items.map {
-            [
-                "profile": $0.name,
-                "account_id": $0.accountId,
-                "role_name": $0.roleName,
+        let payload: [[String: Any]] = items.map { item in
+            var obj: [String: Any] = [
+                "profile": item.name,
+                "account_id": item.accountId,
+                "role_name": item.roleName,
                 "enabled": true,
             ]
+            if let tenant = tenant, !tenant.isEmpty {
+                obj["tenant"] = tenant
+            }
+            return obj
         }
         let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("keyfob-add-\(UUID().uuidString).json")
@@ -718,7 +832,9 @@ public class KeyfobBackend: ObservableObject {
     public func discoverAccounts(
         startUrl: String,
         region: String,
+        tenant: String? = nil,
         caBundle: String? = nil,
+        noCABundle: Bool = false,
         refresh: Bool = false,
         completion: @escaping (DiscoveryReport?, String?) -> Void
     ) {
@@ -729,10 +845,15 @@ public class KeyfobBackend: ObservableObject {
         activeOperation = .discoveringAccounts
 
         var discoverArgs = ["discover", "--start-url", startUrl, "--region", region, "--json"]
+        if let tenant = tenant, !tenant.isEmpty {
+            discoverArgs.append(contentsOf: ["--tenant", tenant])
+        }
         if refresh {
             discoverArgs.append("--refresh")
         }
-        if let ca = caBundle?.trimmingCharacters(in: .whitespacesAndNewlines), !ca.isEmpty {
+        if noCABundle {
+            discoverArgs.append("--no-ca-bundle")
+        } else if let ca = caBundle?.trimmingCharacters(in: .whitespacesAndNewlines), !ca.isEmpty {
             discoverArgs.append(contentsOf: ["--ca-bundle", ca])
         }
 
@@ -750,11 +871,161 @@ public class KeyfobBackend: ObservableObject {
                let data = output.data(using: .utf8),
                let report = AWSParser.shared.parseDiscoveryJSON(data) {
                 self.lastDiscoveryReport = report
+                let cacheKey = "\(report.sso_start_url.trimmingCharacters(in: CharacterSet(charactersIn: "/")))|\(report.sso_region)"
+                self.lastDiscoveryReportsByKey[cacheKey] = report
                 completion(report, nil)
             } else {
                 let reason = exit?.describedForLog ?? "exit code \(code)"
                 let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
                 completion(nil, detail.isEmpty ? reason : detail)
+            }
+        }
+    }
+
+    /// Add another SSO tenant (and optional discovered profiles) without overwriting existing tenants.
+    public func addTenant(
+        name: String,
+        startUrl: String,
+        region: String,
+        caBundleMode: String = "inherit",
+        caBundlePath: String? = nil,
+        profiles: [[String: Any]] = [],
+        renewAfter: Bool = true,
+        completion: @escaping (Bool, String?) -> Void
+    ) {
+        guard !isRunningOperation else {
+            completion(false, "Another operation is currently in progress.")
+            return
+        }
+
+        var tmpURL: URL? = nil
+        if !profiles.isEmpty {
+            let url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("keyfob-tenant-\(UUID().uuidString).json")
+            do {
+                let jsonData = try JSONSerialization.data(withJSONObject: profiles, options: [.prettyPrinted])
+                try jsonData.write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                tmpURL = url
+            } catch {
+                completion(false, "Could not serialize profiles: \(error.localizedDescription)")
+                return
+            }
+        }
+
+        activeOperation = .addingTenant(name)
+
+        var addTenantArgs = [
+            "add-tenant",
+            "--name", name,
+            "--start-url", startUrl,
+            "--region", region,
+        ]
+        if caBundleMode == "none" {
+            addTenantArgs.append("--disable-ca-bundle")
+        } else if caBundleMode == "custom",
+                  let ca = caBundlePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !ca.isEmpty {
+            addTenantArgs.append(contentsOf: ["--ca-bundle-config", ca])
+        }
+        if let tmpPath = tmpURL?.path {
+            addTenantArgs.append(contentsOf: ["--profiles-json", tmpPath])
+        }
+
+        ProcessRunner.shared.runKeyfob(
+            args: addTenantArgs,
+            operationLabel: "add-tenant",
+            cancellable: true
+        ) { [weak self] code, _, errorOutput in
+            if let url = tmpURL { try? FileManager.default.removeItem(at: url) }
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true {
+                self.clearLockContention()
+                if renewAfter && !profiles.isEmpty {
+                    self.renewTenant(name)
+                } else {
+                    self.refreshStatus()
+                }
+                completion(true, nil)
+            } else {
+                let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                completion(false, detail.isEmpty ? (exit?.describedForLog ?? "code \(code)") : detail)
+            }
+        }
+    }
+
+    public func removeTenant(
+        name: String,
+        completion: @escaping (Bool, String?) -> Void
+    ) {
+        guard !isRunningOperation else {
+            completion(false, "Another operation is currently in progress.")
+            return
+        }
+        activeOperation = .removingTenant(name)
+        let removeTenantArgs = ["remove-tenant", name]
+        ProcessRunner.shared.runKeyfob(
+            args: removeTenantArgs,
+            operationLabel: "remove-tenant",
+            cancellable: true
+        ) { [weak self] code, _, errorOutput in
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true {
+                self.clearLockContention()
+                self.refreshStatus { _ in completion(true, nil) }
+            } else {
+                let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                completion(false, detail.isEmpty ? (exit?.describedForLog ?? "code \(code)") : detail)
+            }
+        }
+    }
+
+    /// Update global (`tenant == nil`) or per-tenant (`tenant != nil`) CA bundle settings in accounts.yaml.
+    public func setCABundle(
+        tenant: String? = nil,
+        mode: String,
+        path: String? = nil,
+        completion: ((Bool, String?) -> Void)? = nil
+    ) {
+        guard !isRunningOperation else {
+            completion?(false, "Another operation is currently in progress.")
+            return
+        }
+        activeOperation = .updatingCABundle
+
+        var setCAArgs = ["set-ca-bundle"]
+        if let tenant = tenant, !tenant.isEmpty {
+            setCAArgs.append(contentsOf: ["--tenant", tenant])
+        }
+        if mode == "inherit" {
+            setCAArgs.append("--inherit")
+        } else if mode == "none" {
+            setCAArgs.append("--disable")
+        } else if let path = path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            setCAArgs.append(contentsOf: ["--path", path])
+        }
+
+        ProcessRunner.shared.runKeyfob(
+            args: setCAArgs,
+            operationLabel: "set-ca-bundle",
+            cancellable: true
+        ) { [weak self] code, _, errorOutput in
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true {
+                self.clearLockContention()
+                self.refreshStatus { _ in completion?(true, nil) }
+            } else {
+                let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                completion?(false, detail.isEmpty ? (exit?.describedForLog ?? "code \(code)") : detail)
             }
         }
     }

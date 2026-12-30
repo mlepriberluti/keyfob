@@ -22,6 +22,7 @@ enum ProfileSort: String, CaseIterable, Identifiable {
 final class ManageProfilesViewModel: ObservableObject {
     @Published var searchText: String = ""
     @Published var filter: ProfileFilter = .all
+    @Published var tenantFilter: String = ""
     @Published var sort: ProfileSort = .name
     @Published var needsRenewBanner: Bool = false
     @Published var bannerError: String? = nil
@@ -35,6 +36,7 @@ struct ManageProfilesView: View {
 
     let onAddProfile: () -> Void
     let onDiscoverAccounts: () -> Void
+    let onAddTenant: () -> Void
     let onCleanupAWSFiles: () -> Void
     let onConfirmRemove: (String) -> Void
 
@@ -42,12 +44,14 @@ struct ManageProfilesView: View {
         vm: ManageProfilesViewModel,
         onAddProfile: @escaping () -> Void,
         onDiscoverAccounts: @escaping () -> Void,
+        onAddTenant: @escaping () -> Void = {},
         onCleanupAWSFiles: @escaping () -> Void = {},
         onConfirmRemove: @escaping (String) -> Void
     ) {
         self.vm = vm
         self.onAddProfile = onAddProfile
         self.onDiscoverAccounts = onDiscoverAccounts
+        self.onAddTenant = onAddTenant
         self.onCleanupAWSFiles = onCleanupAWSFiles
         self.onConfirmRemove = onConfirmRemove
     }
@@ -74,10 +78,15 @@ struct ManageProfilesView: View {
             }
             guard matchesFilter else { return false }
 
+            if backend.currentStatus.isMultiTenant, !vm.tenantFilter.isEmpty, p.tenant != vm.tenantFilter {
+                return false
+            }
+
             if query.isEmpty { return true }
             return p.name.lowercased().contains(query)
                 || p.accountId.lowercased().contains(query)
                 || p.roleName.lowercased().contains(query)
+                || p.tenant.lowercased().contains(query)
         }
 
         return filtered.sorted { lhs, rhs in
@@ -174,12 +183,16 @@ struct ManageProfilesView: View {
                 .disabled(isRunning)
                 .help("Inspect and remove unmanaged or duplicate profiles in ~/.aws/config & ~/.aws/credentials")
 
-                Button {
-                    onDiscoverAccounts()
+                Menu {
+                    Button("Discover / Reconfigure SSO…") {
+                        onDiscoverAccounts()
+                    }
+                    Button("Add Another SSO Tenant…") {
+                        onAddTenant()
+                    }
                 } label: {
                     Label("Discover…", systemImage: "sparkles")
                 }
-                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .fixedSize()
                 .disabled(isRunning)
@@ -226,6 +239,17 @@ struct ManageProfilesView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 245)
+
+                if backend.currentStatus.isMultiTenant {
+                    Picker("Tenant", selection: $vm.tenantFilter) {
+                        Text("All Tenants").tag("")
+                        ForEach(backend.currentStatus.tenants) { t in
+                            Text(t.name).tag(t.name)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 120)
+                }
 
                 Picker("Sort", selection: $vm.sort) {
                     ForEach(ProfileSort.allCases) { s in
@@ -322,6 +346,15 @@ struct ManageProfilesView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .help(profile.name)
+                if backend.currentStatus.isMultiTenant {
+                    Text(profile.tenant)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.secondary.opacity(0.16)))
+                        .fixedSize()
+                }
                 if isDefault {
                     Text("DEFAULT")
                         .font(.system(size: 8.5, weight: .bold))
@@ -604,6 +637,7 @@ public class ManageProfilesWindowController: NSWindowController {
             vm: viewModel,
             onAddProfile: { AddProfileWindowController.shared.showAddWindow() },
             onDiscoverAccounts: { SetupWizardWindowController.shared.showWizard() },
+            onAddTenant: { SetupWizardWindowController.shared.showAddTenantWizard() },
             onCleanupAWSFiles: { CleanupProfilesWindowController.shared.showCleanupWindow() },
             onConfirmRemove: { [weak self] name in self?.confirmRemove(name) }
         ))

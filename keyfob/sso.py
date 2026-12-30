@@ -143,10 +143,17 @@ def find_shadowing_cli() -> str | None:
 
 
 class SSOSession:
-    def __init__(self, start_url: str, region: str, session_name: str | None = None):
+    def __init__(
+        self,
+        start_url: str,
+        region: str,
+        session_name: str | None = None,
+        verify: str | bool | None = None,
+    ):
         self.start_url = start_url
         self.region = region
         self.session_name = session_name or None
+        self.verify = verify
         self.sso_cache_dir = paths.sso_cache_dir()
 
     def get_token_hash(self) -> str:
@@ -204,14 +211,16 @@ class SSOSession:
         return True
 
     def get_oidc_client(self):
-        return boto3.client(
-            "sso-oidc",
-            region_name=self.region,
-            config=Config(
+        kwargs: dict = {
+            "region_name": self.region,
+            "config": Config(
                 signature_version=UNSIGNED,
                 retries={"max_attempts": 3, "mode": "standard"},
             ),
-        )
+        }
+        if self.verify is not None:
+            kwargs["verify"] = self.verify
+        return boto3.client("sso-oidc", **kwargs)
 
     def refresh(self) -> bool:
         """Exchange the cached refresh token for a fresh access token."""
@@ -281,15 +290,17 @@ class SSOSession:
         return self.refresh()
 
     def get_sso_client(self):
-        return boto3.client(
-            "sso",
-            region_name=self.region,
-            config=Config(
+        kwargs: dict = {
+            "region_name": self.region,
+            "config": Config(
                 signature_version=UNSIGNED,
                 retries={"max_attempts": 5, "mode": "adaptive"},
                 max_pool_connections=10,
             ),
-        )
+        }
+        if self.verify is not None:
+            kwargs["verify"] = self.verify
+        return boto3.client("sso", **kwargs)
 
     def logout(self) -> None:
         """Best-effort server-side token invalidation."""

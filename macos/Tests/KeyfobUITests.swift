@@ -324,7 +324,7 @@ enum KeyfobUITests {
             for tab in SettingsTab.allCases {
                 vm.selectedTab = tab
                 let size = measureView(PreferencesView(vm: vm, onChooseCLI: {}, onResetCredentials: {}))
-                expectEqual(Int(round(size.width)), 550, "Settings \(tab.rawValue) width is 550pt")
+                expectEqual(Int(round(size.width)), 580, "Settings \(tab.rawValue) width is 580pt")
                 expectEqual(Int(round(size.height)), 545, "Settings \(tab.rawValue) height is 545pt")
             }
         }
@@ -387,6 +387,64 @@ enum KeyfobUITests {
             let size = measureView(cleanupView, proposedWidth: 860)
             expect(size.width >= 820, "CleanupProfilesView respects minWidth 820 (got \(size.width))")
             expect(size.height >= 460, "CleanupProfilesView respects minHeight 460 (got \(size.height))")
+        }
+
+        // 12. Multi-tenant Popover, ManageProfiles, and Add-Tenant Wizard layout bounds
+        do {
+            let now = Date()
+            var multiStatus = makeSyntheticStatus(profileCount: 8)
+            multiStatus.tenants = [
+                TenantStatus(
+                    name: "work",
+                    startUrl: "https://work.awsapps.com/start",
+                    region: "eu-west-1",
+                    sessionName: "keyfob-work",
+                    status: .active,
+                    expiresAt: now.addingTimeInterval(3 * 3600),
+                    remainingStr: "3h",
+                    refreshable: true,
+                    caBundle: nil,
+                    caBundleMode: "inherit"
+                ),
+                TenantStatus(
+                    name: "personal",
+                    startUrl: "https://personal.awsapps.com/start",
+                    region: "us-east-1",
+                    sessionName: "keyfob-personal",
+                    status: .missing,
+                    expiresAt: nil,
+                    remainingStr: "No session",
+                    refreshable: false,
+                    caBundle: nil,
+                    caBundleMode: "none"
+                ),
+            ]
+            multiStatus.globalCABundle = "/tmp/corp.pem"
+            for i in multiStatus.profiles.indices {
+                multiStatus.profiles[i].tenant = (i % 2 == 0) ? "work" : "personal"
+            }
+            backend.applySyntheticStateForTesting(status: multiStatus)
+
+            let popVM = PopoverViewModel()
+            let popSize = measureView(PopoverView(vm: popVM, actions: noopPopoverActions()))
+            expectEqual(Int(round(popSize.width)), 416, "Multi-tenant popover width stays 416pt")
+            expect(popSize.height <= 760, "Multi-tenant popover height stays bounded (got \(popSize.height))")
+
+            let manageVM = ManageProfilesViewModel()
+            let manageView = ManageProfilesView(
+                vm: manageVM, onAddProfile: {}, onDiscoverAccounts: {}, onConfirmRemove: { _ in }
+            )
+            let manageMinW = measureMinimumWidth(manageView)
+            expect(manageMinW <= 960, "Multi-tenant ManageProfilesView fits inside 960pt window (got \(manageMinW))")
+
+            let wizardVM = SetupWizardViewModel(mode: .addTenant)
+            wizardVM.tenantName = "personal"
+            wizardVM.startUrl = "https://personal.awsapps.com/start"
+            wizardVM.region = "us-east-1"
+            wizardVM.caBundleChoice = .none
+            expectEqual(wizardVM.canDiscover, true, "Add-tenant wizard validates valid tenant name + URL")
+            let wizardSize = measureView(SetupWizardView(vm: wizardVM, onDismiss: {}, onBrowseCABundle: {}))
+            expectEqual(Int(round(wizardSize.width)), 640, "Add-tenant wizard width is 640pt")
         }
 
         if failures > 0 {

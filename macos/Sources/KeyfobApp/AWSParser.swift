@@ -9,14 +9,28 @@ public struct PythonStatus: Decodable {
         public let session_name: String?
         public let refreshable: Bool?
     }
+    public struct Tenant: Decodable {
+        public let name: String
+        public let start_url: String
+        public let region: String
+        public let session_name: String?
+        public let valid: Bool
+        public let expires_at: String?
+        public let refreshable: Bool?
+        public let ca_bundle: String?
+        public let ca_bundle_mode: String?
+    }
     public struct Profile: Decodable {
         public let name: String
+        public let tenant: String?
         public let account_id: String
         public let role_name: String
         public let enabled: Bool
         public let credentials_expiration: String?
     }
     public let sso: SSO
+    public let tenants: [Tenant]?
+    public let global_ca_bundle: String?
     public let default_profile: String?
     public let profiles: [Profile]
 }
@@ -43,6 +57,7 @@ public class AWSParser {
             status.ssoRegion = decoded.sso.region
             status.ssoSessionName = decoded.sso.session_name
             status.ssoRefreshable = decoded.sso.refreshable ?? false
+            status.globalCABundle = decoded.global_ca_bundle
             status.defaultProfile = decoded.default_profile
 
             if let expStr = decoded.sso.expires_at, let expDate = parseISO8601Date(expStr) {
@@ -59,6 +74,55 @@ public class AWSParser {
             } else {
                 status.ssoStatus = .missing
                 status.ssoRemainingStr = "No active SSO session cache"
+            }
+
+            if let rawTenants = decoded.tenants, !rawTenants.isEmpty {
+                status.tenants = rawTenants.map { t in
+                    let tRefreshable = t.refreshable ?? false
+                    var tExpDate: Date? = nil
+                    let tStatus: HealthStatus
+                    let tRemaining: String
+                    if let expStr = t.expires_at, let expDate = parseISO8601Date(expStr) {
+                        tExpDate = expDate
+                        if expDate > now {
+                            tStatus = (expDate.timeIntervalSince(now) < warnThreshold) ? .warning : .active
+                            tRemaining = formatTimeRemaining(expiry: expDate, now: now)
+                        } else {
+                            tStatus = .expired
+                            tRemaining = tRefreshable ? "Refreshing…" : "Expired"
+                        }
+                    } else {
+                        tStatus = .missing
+                        tRemaining = "No session"
+                    }
+                    return TenantStatus(
+                        name: t.name,
+                        startUrl: t.start_url,
+                        region: t.region,
+                        sessionName: t.session_name ?? "keyfob",
+                        status: tStatus,
+                        expiresAt: tExpDate,
+                        remainingStr: tRemaining,
+                        refreshable: tRefreshable,
+                        caBundle: t.ca_bundle,
+                        caBundleMode: t.ca_bundle_mode ?? "inherit"
+                    )
+                }
+            } else if let startUrl = decoded.sso.start_url, let region = decoded.sso.region {
+                status.tenants = [
+                    TenantStatus(
+                        name: "default",
+                        startUrl: startUrl,
+                        region: region,
+                        sessionName: decoded.sso.session_name ?? "keyfob",
+                        status: status.ssoStatus,
+                        expiresAt: status.ssoExpiresAt,
+                        remainingStr: status.ssoRemainingStr,
+                        refreshable: status.ssoRefreshable,
+                        caBundle: nil,
+                        caBundleMode: "inherit"
+                    )
+                ]
             }
 
             var profileInfos: [ProfileInfo] = []
@@ -112,21 +176,29 @@ public class AWSParser {
                         enabled: p.enabled,
                         expirationDate: expDate,
                         expirationStr: expStr,
-                        status: health
+                        status: health,
+                        tenant: p.tenant ?? status.tenants.first?.name ?? "default"
                     )
                 )
             }
 
             status.profiles = profileInfos
 
-            if status.ssoStatus == .expired || hasExpiredEnabledProfile {
+            let anyTenantExpired = status.tenants.contains { $0.status == .expired }
+            let anyTenantMissing = status.tenants.contains { $0.status == .missing }
+            let anyTenantWarning = status.tenants.contains { $0.status == .warning }
+            let allTenantsActive = !status.tenants.isEmpty && status.tenants.allSatisfy { $0.status == .active }
+
+            if status.ssoStatus == .expired || anyTenantExpired || hasExpiredEnabledProfile {
                 status.overallStatus = .expired
-            } else if status.ssoStatus == .warning || hasWarningEnabledProfile || hasMissingEnabledProfile {
+            } else if status.ssoStatus == .warning || anyTenantWarning || hasWarningEnabledProfile || hasMissingEnabledProfile {
                 status.overallStatus = .warning
             } else if hasUnknownExpiryEnabledProfile {
                 status.overallStatus = .unknownExpiry
-            } else if status.ssoStatus == .active {
+            } else if allTenantsActive || (status.tenants.isEmpty && status.ssoStatus == .active) {
                 status.overallStatus = .active
+            } else if anyTenantMissing {
+                status.overallStatus = .missing
             } else {
                 status.overallStatus = .missing
             }

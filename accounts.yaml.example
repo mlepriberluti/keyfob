@@ -21,3 +21,27 @@ profiles:
     account_id: "333333333333"
     role_name: ReadOnlyAccess
     enabled: false
+
+# ---------------------------------------------------------------------------
+# Multi-tenant example (replace sso_start_url / sso_region above with `tenants:`):
+#
+# ca_bundle: /path/to/global-ca.pem     # optional global default CA bundle
+# tenants:
+#   work:
+#     sso_start_url: https://org-a.awsapps.com/start
+#     sso_region: eu-west-1             # inherits global ca_bundle
+#   personal:
+#     sso_start_url: https://org-b.awsapps.com/start
+#     sso_region: us-east-1
+#     ca_bundle: false                  # opt out of global ca_bundle (or set a tenant-specific PEM)
+# profiles:
+#   - profile: work-dev
+#     tenant: work
+#     account_id: "111111111111"
+#     role_name: PowerUserAccess
+#     enabled: true
+#   - profile: personal-lab
+#     tenant: personal
+#     account_id: "222222222222"
+#     role_name: AdministratorAccess
+#     enabled: true

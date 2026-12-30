@@ -124,19 +124,26 @@ def _render_ini_blocks(blocks: list[dict], *, strip_empty_wrappers: bool = False
 
 
 def _extract_profile_sections(
-    text: str, profile_names: set, session_name: str | None = None
+    text: str,
+    profile_names: set,
+    session_name: str | None = None,
+    session_names: set[str] | None = None,
 ) -> tuple[str, dict]:
     """Remove ``[profile <name>]`` sections for ``profile_names`` from ``text``.
 
     Returns the remaining text and ``{profile_name: {key: value}}`` for each
     section removed so non-managed keys can be preserved. Also drops any stray
-    ``[sso-session <session_name>]`` section outside the managed block to avoid
+    ``[sso-session <name>]`` sections outside the managed block to avoid
     duplicate session definitions.
     """
-    if not profile_names and not session_name:
+    target_sessions: set[str] = set(session_names or set())
+    if session_name:
+        target_sessions.add(session_name)
+
+    if not profile_names and not target_sessions:
         return text, {}
 
-    session_header = f"sso-session {session_name}" if session_name else None
+    session_headers = {f"sso-session {s}" for s in target_sessions}
 
     lines = text.splitlines(keepends=True)
     kept: list[str] = []
@@ -150,7 +157,7 @@ def _extract_profile_sections(
             name = header.group("name").strip()
             target = name[len("profile "):].strip() if name.startswith("profile ") else None
             current = target if target in profile_names else None
-            dropping = session_header is not None and name == session_header
+            dropping = name in session_headers
             if current is not None:
                 extracted.setdefault(current, {})
                 continue
@@ -252,6 +259,21 @@ class AWSFilesManager:
         profiles: list,
         session_name: str = "keyfob",
     ):
+        from .config import DEFAULT_TENANT_NAME, TenantConfig
+
+        tenant = TenantConfig(
+            name=DEFAULT_TENANT_NAME,
+            sso_start_url=sso_start_url,
+            sso_region=sso_region,
+            sso_session_name=session_name,
+        )
+        self.update_config_tenants([tenant], profiles)
+
+    def update_config_tenants(self, tenants: list, profiles: list):
+        """Write one ``# >>> keyfob managed >>>`` block supporting 1 or many SSO tenants."""
+        if not tenants:
+            return
+
         config_content = ""
         if self.config_path.exists():
             with open(self.config_path) as f:
@@ -263,9 +285,13 @@ class AWSFilesManager:
         had_managed_block = bool(pattern.search(config_content))
         unmanaged_content = pattern.sub(_BLOCK_PLACEHOLDER, config_content, count=1)
 
+        tenants_by_name = {t.name: t for t in tenants}
+        default_tenant = tenants[0]
+        session_names = {t.sso_session_name for t in tenants}
+
         wanted = {p.get("profile") for p in profiles if p.get("profile")}
         unmanaged_content, adopted = _extract_profile_sections(
-            unmanaged_content, wanted, session_name
+            unmanaged_content, wanted, session_names=session_names
         )
         if adopted and not had_managed_block:
             log.info(
@@ -278,12 +304,14 @@ class AWSFilesManager:
             "# >>> keyfob managed >>>",
             "# This block is managed by keyfob. Manual edits inside it will be overwritten.",
             "",
-            f"[sso-session {session_name}]",
-            f"sso_start_url = {sso_start_url}",
-            f"sso_region = {sso_region}",
-            f"sso_registration_scopes = {SSO_REGISTRATION_SCOPES}",
-            "",
         ]
+
+        for tenant in tenants:
+            managed_config.append(f"[sso-session {tenant.sso_session_name}]")
+            managed_config.append(f"sso_start_url = {tenant.sso_start_url}")
+            managed_config.append(f"sso_region = {tenant.sso_region}")
+            managed_config.append(f"sso_registration_scopes = {SSO_REGISTRATION_SCOPES}")
+            managed_config.append("")
 
         for p in profiles:
             profile_name = p.get("profile")
@@ -294,11 +322,12 @@ class AWSFilesManager:
                 log.warning("Skipping incomplete profile entry: %s", p)
                 continue
 
+            tenant = tenants_by_name.get(p.get("tenant") or default_tenant.name, default_tenant)
             managed_config.append(f"[profile {profile_name}]")
-            managed_config.append(f"sso_session = {session_name}")
+            managed_config.append(f"sso_session = {tenant.sso_session_name}")
             managed_config.append(f"sso_account_id = {account_id}")
             managed_config.append(f"sso_role_name = {role_name}")
-            managed_config.append(f"region = {sso_region}")
+            managed_config.append(f"region = {tenant.sso_region}")
             for key, value in sorted(adopted.get(profile_name, {}).items()):
                 if key not in _MANAGED_KEYS:
                     managed_config.append(f"{key} = {value}")
@@ -386,6 +415,7 @@ class AWSFilesManager:
         self,
         managed_profiles: list[dict] | None = None,
         managed_session_name: str = "keyfob",
+        managed_session_names: set[str] | None = None,
     ) -> dict:
         """Inventory every profile across ~/.aws/config and ~/.aws/credentials.
 
@@ -497,10 +527,11 @@ class AWSFilesManager:
                 else:
                     unmanaged_by_target[target_key] = name
 
+        protected_sessions = set(managed_session_names or {managed_session_name})
         orphaned_sessions = [
             s
             for s in defined_sessions
-            if s != managed_session_name and s not in referenced_sessions
+            if s not in protected_sessions and s not in referenced_sessions
         ]
 
         ordered = sorted(
@@ -521,6 +552,7 @@ class AWSFilesManager:
         deduplicate: bool = True,
         prune_orphaned_sso_sessions: bool = True,
         managed_session_name: str = "keyfob",
+        managed_session_names: set[str] | None = None,
         dry_run: bool = False,
     ) -> dict:
         """Safely remove targeted profiles, deduplicate repeated sections, and prune dead sso-sessions.
@@ -576,12 +608,13 @@ class AWSFilesManager:
                     and b["kind"] == "profile"
                     and b["kv"].get("sso_session")
                 }
+                protected_sessions = set(managed_session_names or {managed_session_name})
                 final_blocks: list[dict] = []
                 for b in kept_blocks:
                     if (
                         b["type"] == "section"
                         and b["kind"] == "sso-session"
-                        and b["name"] != managed_session_name
+                        and b["name"] not in protected_sessions
                         and b["name"] not in remaining_refs
                     ):
                         pruned_sessions.append(b["name"])

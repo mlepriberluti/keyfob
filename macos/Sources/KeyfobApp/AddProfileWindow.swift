@@ -22,6 +22,7 @@ struct AddCandidateRow: Identifiable, Equatable {
 
 final class AddProfileViewModel: ObservableObject {
     @Published var mode: AddProfileMode
+    @Published var selectedTenant: String = ""
 
     // From AWS SSO mode
     @Published var searchText: String = ""
@@ -40,8 +41,9 @@ final class AddProfileViewModel: ObservableObject {
     @Published var isSubmitting: Bool = false
     @Published var errorMessage: String? = nil
 
-    init(hasSSOConfigured: Bool) {
+    init(hasSSOConfigured: Bool, initialTenant: String = "") {
         self.mode = hasSSOConfigured ? .fromSSO : .manual
+        self.selectedTenant = initialTenant
     }
 
     var trimmedName: String { profileName.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -174,11 +176,37 @@ struct AddProfileView: View {
         }
     }
 
+    private var activeTenantStatus: TenantStatus? {
+        let tenants = backend.currentStatus.tenants
+        if let match = tenants.first(where: { $0.name == vm.selectedTenant }) {
+            return match
+        }
+        return tenants.first
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text("Add AWS Profile")
                     .font(.system(size: 14, weight: .semibold))
+                if backend.currentStatus.isMultiTenant {
+                    Picker("Tenant", selection: Binding(
+                        get: { activeTenantStatus?.name ?? "" },
+                        set: { newTenant in
+                            vm.selectedTenant = newTenant
+                            if vm.mode == .fromSSO {
+                                vm.candidates = []
+                                loadCandidates(refresh: false)
+                            }
+                        }
+                    )) {
+                        ForEach(backend.currentStatus.tenants) { t in
+                            Text(t.name).tag(t.name)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 135)
+                }
                 Spacer()
                 Picker("Mode", selection: Binding(
                     get: { vm.mode },
@@ -502,22 +530,28 @@ struct AddProfileView: View {
     // MARK: - Actions
 
     private func loadCandidates(refresh: Bool) {
-        guard let startUrl = backend.currentStatus.ssoStartUrl,
-              let region = backend.currentStatus.ssoRegion,
-              !startUrl.isEmpty, !region.isEmpty else {
+        let startUrl = activeTenantStatus?.startUrl ?? backend.currentStatus.ssoStartUrl ?? ""
+        let region = activeTenantStatus?.region ?? backend.currentStatus.ssoRegion ?? ""
+        let tenantArg = backend.currentStatus.isMultiTenant ? activeTenantStatus?.name : nil
+
+        guard !startUrl.isEmpty, !region.isEmpty else {
             vm.mode = .manual
             return
         }
 
-        if !refresh, let mem = backend.lastDiscoveryReport,
-           mem.sso_start_url == startUrl, mem.sso_region == region {
+        if !refresh, let mem = backend.cachedDiscoveryReport(startUrl: startUrl, region: region) {
             populate(from: mem)
             return
         }
 
         vm.errorMessage = nil
         vm.isLoadingDiscovery = true
-        backend.discoverAccounts(startUrl: startUrl, region: region, refresh: refresh) { report, err in
+        backend.discoverAccounts(
+            startUrl: startUrl,
+            region: region,
+            tenant: tenantArg,
+            refresh: refresh
+        ) { report, err in
             DispatchQueue.main.async {
                 vm.isLoadingDiscovery = false
                 if let report = report {
@@ -530,9 +564,13 @@ struct AddProfileView: View {
     }
 
     private func populate(from report: DiscoveryReport) {
+        let targetTenant = activeTenantStatus?.name
+        let relevantExisting = backend.currentStatus.isMultiTenant && targetTenant != nil
+            ? backend.currentStatus.profiles.filter { $0.tenant == targetTenant }
+            : backend.currentStatus.profiles
         let rows = AddProfileViewModel.buildCandidates(
             from: report,
-            existingProfiles: backend.currentStatus.profiles
+            existingProfiles: relevantExisting
         )
         vm.candidates = rows
         if let cachedAt = report.cached_at, let dt = AWSParser.shared.parseISO8601Date(cachedAt) {
@@ -557,7 +595,8 @@ struct AddProfileView: View {
             )
         }
 
-        backend.addProfiles(items, renewAfter: vm.renewAfterAdding) { success, errMsg in
+        let tenantArg = backend.currentStatus.isMultiTenant ? activeTenantStatus?.name : nil
+        backend.addProfiles(items, tenant: tenantArg, renewAfter: vm.renewAfterAdding) { success, errMsg in
             DispatchQueue.main.async {
                 vm.isSubmitting = false
                 if success {
@@ -574,10 +613,12 @@ struct AddProfileView: View {
         vm.errorMessage = nil
         vm.isSubmitting = true
 
+        let tenantArg = backend.currentStatus.isMultiTenant ? activeTenantStatus?.name : nil
         backend.addNewProfile(
             name: vm.trimmedName,
             accountId: vm.trimmedAccountId,
             roleName: vm.trimmedRole,
+            tenant: tenantArg,
             renewAfter: vm.renewAfterAdding
         ) { success, errMsg in
             DispatchQueue.main.async {
@@ -614,8 +655,12 @@ public class AddProfileWindowController: NSWindowController {
 
     public func showAddWindow() {
         let status = KeyfobBackend.shared.currentStatus
-        let hasSSO = (status.ssoStartUrl?.isEmpty == false && status.ssoRegion?.isEmpty == false)
-        let vm = AddProfileViewModel(hasSSOConfigured: hasSSO)
+        let hasSSO = !status.tenants.isEmpty
+            || (status.ssoStartUrl?.isEmpty == false && status.ssoRegion?.isEmpty == false)
+        let vm = AddProfileViewModel(
+            hasSSOConfigured: hasSSO,
+            initialTenant: status.tenants.first?.name ?? ""
+        )
         currentViewModel = vm
         let hosting = NSHostingController(rootView: AddProfileView(vm: vm, onDismiss: { [weak self] in
             self?.window?.close()

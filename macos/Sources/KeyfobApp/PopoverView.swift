@@ -5,6 +5,7 @@ import Combine
 
 public final class PopoverViewModel: ObservableObject {
     @Published public var showDisabledProfiles: Bool = false
+    @Published public var selectedTenant: String? = nil
     @Published public var searchText: String = ""
     @Published public var copiedProfileName: String? = nil
     @Published public var copiedStartURL: Bool = false
@@ -51,7 +52,12 @@ public struct PopoverView: View {
     public static let inlineScrollThreshold = 10
 
     private var baseDisplayedProfiles: [ProfileInfo] {
-        vm.showDisabledProfiles ? status.profiles : status.profiles.filter { $0.enabled }
+        var list = vm.showDisabledProfiles ? status.profiles : status.profiles.filter { $0.enabled }
+        if status.isMultiTenant, let t = vm.selectedTenant,
+           status.tenants.contains(where: { $0.name == t }) {
+            list = list.filter { $0.tenant == t }
+        }
+        return list
     }
 
     private var showInlineSearch: Bool {
@@ -77,6 +83,8 @@ public struct PopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             if status.configMissing {
                 welcomeSetupCard
+            } else if status.isMultiTenant {
+                multiTenantHeaderCard
             } else {
                 headerCard
             }
@@ -92,7 +100,7 @@ public struct PopoverView: View {
             if !status.configMissing {
                 if let reason = status.errorReason {
                     errorBanner(reason: reason)
-                } else if needsSignIn {
+                } else if needsSignIn && !status.isMultiTenant {
                     signInBanner
                 }
 
@@ -150,6 +158,103 @@ public struct PopoverView: View {
             .disabled(isRunning)
         }
         .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
+        )
+    }
+
+    private var multiTenantHeaderCard: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(headerStatusColor.opacity(0.16))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: headerSymbol)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(headerStatusColor)
+                }
+                Text("AWS SSO Sessions")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("(\(status.tenants.count) tenants)")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                Spacer()
+                autoRenewChip
+            }
+
+            VStack(spacing: 4) {
+                ForEach(status.tenants) { tenant in
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(profileColor(tenant.status))
+                            .frame(width: 7, height: 7)
+                        VStack(alignment: .leading, spacing: 0.5) {
+                            Text(tenant.name)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
+                            Text("\(shortenedURL(tenant.startUrl)) · \(tenant.region)")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(Color(nsColor: .tertiaryLabelColor))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 4)
+                        if tenant.needsBrowserLogin {
+                            Button("Sign In") {
+                                backend.triggerSSOBrowserLogin(tenant: tenant.name)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                            .disabled(isRunning)
+                        } else {
+                            Text(tenant.remainingStr)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                            if tenant.refreshable {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.green)
+                                    .help("Silent refresh token available")
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .windowBackgroundColor).opacity(0.45)))
+                }
+            }
+
+            if status.isKnown {
+                HStack(spacing: 6) {
+                    Text("Checked \(formattedTime(status.lastCheckedAt))")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(nsColor: .tertiaryLabelColor))
+                    if let def = status.defaultProfile {
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(nsColor: .tertiaryLabelColor))
+                        HStack(spacing: 3) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 8.5))
+                                .foregroundColor(.yellow)
+                            Text("default: \(def)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(Color(nsColor: .controlBackgroundColor).opacity(0.65))
@@ -492,7 +597,7 @@ public struct PopoverView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
-            .disabled(isRunning || needsSignIn || status.profiles.isEmpty)
+            .disabled(isRunning || !status.hasAnyValidOrRefreshableTenant || status.profiles.isEmpty)
             .keyboardShortcut("r", modifiers: .command)
 
             if let quick = effectiveQuickProfile {
@@ -505,7 +610,7 @@ public struct PopoverView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .disabled(isRunning || needsSignIn)
+                .disabled(isRunning || !status.hasAnyValidOrRefreshableTenant)
                 .help("Quick renew profile '\(quick)'")
                 .keyboardShortcut("k", modifiers: .command)
             }
@@ -562,6 +667,17 @@ public struct PopoverView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
+            }
+
+            if status.isMultiTenant {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        tenantFilterChip(label: "All", tenant: nil)
+                        ForEach(status.tenants) { tenant in
+                            tenantFilterChip(label: tenant.name, tenant: tenant.name)
+                        }
+                    }
+                }
             }
 
             if showInlineSearch {
@@ -672,11 +788,21 @@ public struct PopoverView: View {
                             .help("Quick Renew profile")
                     }
                 }
-                Text("\(profile.accountId) · \(profile.roleName)")
-                    .font(.system(size: 10))
-                    .foregroundColor(Color(nsColor: .tertiaryLabelColor))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 4) {
+                    if status.isMultiTenant && vm.selectedTenant == nil {
+                        Text(profile.tenant)
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule().fill(Color.secondary.opacity(0.16)))
+                    }
+                    Text("\(profile.accountId) · \(profile.roleName)")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(nsColor: .tertiaryLabelColor))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
 
             Spacer(minLength: 4)
@@ -735,7 +861,7 @@ public struct PopoverView: View {
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
-                .disabled(isRunning || !profile.enabled || needsSignIn)
+                .disabled(isRunning || !profile.enabled || status.tenantsNeedingLogin.contains(where: { $0.name == profile.tenant }))
                 .help("Renew '\(profile.name)'")
             }
         }
@@ -804,6 +930,25 @@ public struct PopoverView: View {
             .foregroundColor(.secondary)
             .help("Quit Keyfob (⌘Q)")
         }
+    }
+
+    private func tenantFilterChip(label: String, tenant: String?) -> some View {
+        let active = (vm.selectedTenant == tenant)
+        return Button {
+            vm.selectedTenant = tenant
+        } label: {
+            Text(label)
+                .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                .foregroundColor(active ? .white : .secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule().fill(
+                        active ? Color.accentColor : Color(nsColor: .controlBackgroundColor).opacity(0.65)
+                    )
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private func profileColor(_ health: HealthStatus) -> Color {

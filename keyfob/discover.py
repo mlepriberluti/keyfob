@@ -77,6 +77,10 @@ def _list_account_roles(sso_client, access_token: str, account_id: str) -> list[
     return sorted(set(roles))
 
 
+def _cache_key(start_url: str, region: str) -> str:
+    return f"{start_url.rstrip('/')}|{region.strip()}"
+
+
 def read_discovery_cache(
     start_url: str,
     region: str,
@@ -95,11 +99,22 @@ def read_discovery_cache(
 
     if not isinstance(payload, dict):
         return None
-    if payload.get("sso_start_url") != start_url or payload.get("sso_region") != region:
+
+    # Support both v2 multi-tenant cache (`tenants: {key: entry}`) and legacy v1 flat cache.
+    entry: dict | None = None
+    tenants_map = payload.get("tenants")
+    if isinstance(tenants_map, dict):
+        candidate = tenants_map.get(_cache_key(start_url, region))
+        if isinstance(candidate, dict):
+            entry = candidate
+    elif payload.get("sso_start_url") == start_url and payload.get("sso_region") == region:
+        entry = payload
+
+    if entry is None:
         return None
 
-    cached_at_str = payload.get("cached_at")
-    accounts = payload.get("accounts")
+    cached_at_str = entry.get("cached_at")
+    accounts = entry.get("accounts")
     if not isinstance(cached_at_str, str) or not isinstance(accounts, list):
         return None
 
@@ -117,18 +132,33 @@ def read_discovery_cache(
 
 
 def write_discovery_cache(start_url: str, region: str, accounts: list[dict]) -> str:
-    """Persist discovered accounts atomically at 0600 and return ``cached_at`` ISO string."""
+    """Persist discovered accounts per tenant atomically at 0600 and return ``cached_at``."""
     from .awsfiles import atomic_write
 
     cached_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    payload = {
+    cache_path = paths.discovery_cache_file()
+    tenants_map: dict[str, dict] = {}
+    if cache_path.exists():
+        try:
+            existing = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                if isinstance(existing.get("tenants"), dict):
+                    tenants_map = dict(existing["tenants"])
+                elif existing.get("sso_start_url") and existing.get("sso_region"):
+                    old_key = _cache_key(existing["sso_start_url"], existing["sso_region"])
+                    tenants_map[old_key] = existing
+        except (OSError, json.JSONDecodeError):
+            tenants_map = {}
+
+    tenants_map[_cache_key(start_url, region)] = {
         "sso_start_url": start_url,
         "sso_region": region,
         "cached_at": cached_at,
         "accounts": accounts,
     }
+    payload = {"version": 2, "tenants": tenants_map}
     atomic_write(
-        paths.discovery_cache_file(),
+        cache_path,
         lambda f: json.dump(payload, f, indent=2),
         mode=0o600,
         secure_dir=True,

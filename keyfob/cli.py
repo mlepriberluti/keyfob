@@ -13,8 +13,13 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import __version__, paths
 from .awsfiles import AWSFilesManager, file_lock
-from .cabundle import configure_ca_bundle
-from .config import DEFAULT_SSO_SESSION_NAME, AccountsConfig, write_new_config
+from .cabundle import configure_ca_bundle, resolve_trust_for_tenant
+from .config import (
+    DEFAULT_SSO_SESSION_NAME,
+    AccountsConfig,
+    default_session_name_for_tenant,
+    write_new_config,
+)
 from .credentials import CredentialsManager
 from .discover import (
     DEFAULT_DISCOVERY_CACHE_TTL_SECONDS,
@@ -45,6 +50,8 @@ class Context:
     sso: SSOSession
     aws_mgr: AWSFilesManager
     cred_mgr: CredentialsManager
+    sso_by_tenant: dict[str, SSOSession] | None = None
+    cred_mgr_by_tenant: dict[str, CredentialsManager] | None = None
 
 
 def _add_tls_args(p: argparse.ArgumentParser, is_subparser: bool = False) -> None:
@@ -94,10 +101,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     renew_p = subparsers.add_parser("renew", help="Renew credentials for enabled profiles")
     renew_p.add_argument("--profile", nargs="+", help="Specific profile(s) to renew")
+    renew_p.add_argument("--tenant", help="Renew profiles belonging to a single SSO tenant")
     renew_p.add_argument("--dry-run", action="store_true", help="Show what would be renewed without writing")
     _add_tls_args(renew_p, is_subparser=True)
 
     login_p = subparsers.add_parser("login", help="Force an interactive SSO browser login")
+    login_p.add_argument("--tenant", help="Specific SSO tenant name to sign in to")
     _add_tls_args(login_p, is_subparser=True)
 
     reset_p = subparsers.add_parser("reset", help="Clear local AWS credentials and caches")
@@ -111,6 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     discover_p = subparsers.add_parser(
         "discover", help="Sign in and list accessible AWS SSO accounts and roles"
     )
+    discover_p.add_argument("--tenant", help="Discover accounts for a configured SSO tenant")
     discover_p.add_argument("--start-url", help="IAM Identity Center start URL")
     discover_p.add_argument("--region", help="IAM Identity Center AWS region")
     discover_p.add_argument(
@@ -161,11 +171,60 @@ def build_parser() -> argparse.ArgumentParser:
     add_profile_p.add_argument("--name", help="Profile name")
     add_profile_p.add_argument("--account-id", help="12-digit AWS Account ID")
     add_profile_p.add_argument("--role", help="SSO Role Name")
+    add_profile_p.add_argument("--tenant", help="SSO tenant name (for multi-tenant configs)")
     add_profile_p.add_argument(
         "--profiles-json",
         help="Path to a JSON file containing profile objects to append atomically",
     )
     _add_tls_args(add_profile_p, is_subparser=True)
+
+    add_tenant_p = subparsers.add_parser(
+        "add-tenant",
+        help="Add another AWS IAM Identity Center (SSO) tenant to accounts.yaml",
+    )
+    add_tenant_p.add_argument("--name", required=True, help="Short tenant identifier (e.g. work, personal)")
+    add_tenant_p.add_argument("--start-url", required=True, help="IAM Identity Center start URL")
+    add_tenant_p.add_argument("--region", required=True, help="IAM Identity Center AWS region")
+    add_tenant_p.add_argument("--session-name", help="Optional custom [sso-session] name")
+    add_tenant_p.add_argument(
+        "--ca-bundle-config",
+        help="Optional per-tenant CA bundle PEM path (overrides global ca_bundle for this tenant)",
+    )
+    add_tenant_p.add_argument(
+        "--disable-ca-bundle",
+        action="store_true",
+        help="Explicitly disable global ca_bundle for this tenant (use standard public roots)",
+    )
+    add_tenant_p.add_argument(
+        "--profiles-json",
+        help="Optional JSON file of profile objects to append for this tenant",
+    )
+    _add_tls_args(add_tenant_p, is_subparser=True)
+
+    remove_tenant_p = subparsers.add_parser(
+        "remove-tenant",
+        help="Remove an SSO tenant and its profiles from accounts.yaml and AWS CLI files",
+    )
+    remove_tenant_p.add_argument("name", help="Tenant name to remove")
+    _add_tls_args(remove_tenant_p, is_subparser=True)
+
+    set_ca_p = subparsers.add_parser(
+        "set-ca-bundle",
+        help="Configure global or per-tenant custom CA bundle settings in accounts.yaml",
+    )
+    set_ca_p.add_argument("--tenant", help="Scope change to a specific tenant (omit for global)")
+    set_ca_p.add_argument("--path", help="Path to custom CA bundle PEM file")
+    set_ca_p.add_argument(
+        "--disable",
+        action="store_true",
+        help="Disable custom CA bundle (for a tenant, opts out of global ca_bundle; globally, removes ca_bundle)",
+    )
+    set_ca_p.add_argument(
+        "--inherit",
+        action="store_true",
+        help="Remove per-tenant override so the tenant inherits global ca_bundle",
+    )
+    _add_tls_args(set_ca_p, is_subparser=True)
 
     remove_profile_p = subparsers.add_parser("remove-profile", help="Remove a profile from accounts.yaml")
     remove_profile_p.add_argument("profile", nargs="+", help="Profile(s) to remove")
@@ -253,15 +312,32 @@ def build_parser() -> argparse.ArgumentParser:
 # --------------------------------------------------------------------------
 
 def _run_discover_preconfig(args: argparse.Namespace, config_path: Path) -> ExitCode:
+    tenant_arg = getattr(args, "tenant", None)
     start_url = getattr(args, "start_url", None)
     region = getattr(args, "region", None)
     session_name = getattr(args, "session_name", None)
+    verify_arg: str | bool | None = None
 
-    if (not start_url or not region) and config_path.exists():
+    if (tenant_arg or not start_url or not region) and config_path.exists():
         cfg = AccountsConfig(config_path)
-        start_url = start_url or cfg.sso_start_url
-        region = region or cfg.sso_region
-        session_name = session_name or cfg.sso_session_name
+        tenant = cfg.get_tenant(tenant_arg) if tenant_arg else cfg.tenants[0]
+        start_url = start_url or tenant.sso_start_url
+        region = region or tenant.sso_region
+        session_name = session_name or tenant.sso_session_name
+        trust = resolve_trust_for_tenant(
+            tenant_ca_bundle=tenant.ca_bundle,
+            tenant_ca_bundle_mode=tenant.ca_bundle_mode,
+            global_ca_bundle=cfg.ca_bundle,
+            bundle_override=getattr(args, "ca_bundle", None),
+            no_bundle=getattr(args, "no_ca_bundle", False),
+        )
+        verify_arg = trust.boto_verify
+    elif getattr(args, "ca_bundle", None) or getattr(args, "no_ca_bundle", False):
+        trust = resolve_trust_for_tenant(
+            bundle_override=getattr(args, "ca_bundle", None),
+            no_bundle=getattr(args, "no_ca_bundle", False),
+        )
+        verify_arg = trust.boto_verify
 
     if not start_url or not region:
         raise KeyfobError(
@@ -269,7 +345,12 @@ def _run_discover_preconfig(args: argparse.Namespace, config_path: Path) -> Exit
             ExitCode.USAGE_ERROR,
         )
 
-    sso = SSOSession(start_url.strip(), region.strip(), session_name or DEFAULT_SSO_SESSION_NAME)
+    sso = SSOSession(
+        start_url.strip(),
+        region.strip(),
+        session_name or DEFAULT_SSO_SESSION_NAME,
+        verify=verify_arg,
+    )
     accounts, from_cache, cached_at = discover_accounts_cached(
         sso,
         non_interactive=getattr(args, "non_interactive", False),
@@ -333,36 +414,63 @@ def _run_init_preconfig(args: argparse.Namespace, config_path: Path) -> ExitCode
 # --------------------------------------------------------------------------
 
 def _cmd_status(ctx: Context) -> ExitCode:
-    check_status(ctx.config, ctx.sso, ctx.aws_mgr, ctx.args.json)
+    check_status(
+        ctx.config,
+        ctx.sso,
+        ctx.aws_mgr,
+        ctx.args.json,
+        sso_by_tenant=ctx.sso_by_tenant,
+    )
     return ExitCode.SUCCESS
 
 
 def _cmd_login(ctx: Context) -> ExitCode:
-    profiles = ctx.config.get_profiles(only_enabled=True)
-    if not profiles:
-        raise KeyfobError("No enabled profiles to login with.", ExitCode.USAGE_ERROR)
-
     if getattr(ctx.args, "non_interactive", False):
         raise KeyfobError(
             "login needs a browser; re-run without --non-interactive.",
             ExitCode.SSO_LOGIN_REQUIRED,
         )
 
-    ctx.aws_mgr.update_config(
-        ctx.config.sso_start_url,
-        ctx.config.sso_region,
-        profiles,
-        ctx.config.sso_session_name,
-    )
+    requested_tenant = getattr(ctx.args, "tenant", None)
+    all_enabled = ctx.config.get_profiles(only_enabled=True)
+    if all_enabled:
+        ctx.aws_mgr.update_config_tenants(ctx.config.tenants, all_enabled)
 
-    if not ctx.sso.sso_login(profiles[0].get("profile")):
+    if requested_tenant:
+        target_tenants = [ctx.config.get_tenant(requested_tenant)]
+    elif ctx.config.is_multi_tenant:
+        # Sign in to any expired tenant(s), or all tenants if every session is already valid.
+        sessions = ctx.sso_by_tenant or {}
+        expired = [
+            t
+            for t in ctx.config.tenants
+            if not sessions.get(t.name, ctx.sso).is_token_valid()
+        ]
+        target_tenants = expired or list(ctx.config.tenants)
+    else:
+        if not all_enabled and not ctx.config.get_profiles(only_enabled=False):
+            raise KeyfobError("No profiles configured to login with.", ExitCode.USAGE_ERROR)
+        target_tenants = [ctx.config.tenants[0]]
+
+    succeeded = 0
+    for tenant in target_tenants:
+        t_sso = (ctx.sso_by_tenant or {}).get(tenant.name, ctx.sso)
+        t_profiles = ctx.config.get_profiles(only_enabled=True, tenant=tenant.name)
+        label_profile = t_profiles[0].get("profile") if t_profiles else tenant.name
+        if not t_sso.sso_login(label_profile):
+            continue
+        succeeded += 1
+        if not t_sso.can_refresh():
+            log.warning(
+                "[%s] Signed in, but the cached token carries no refresh token: unattended "
+                "renewal is unavailable. Check your IAM Identity Center session policy.",
+                tenant.name,
+            )
+
+    if succeeded == 0:
         return ExitCode.FAILURE
-
-    if not ctx.sso.can_refresh():
-        log.warning(
-            "Signed in, but the cached token carries no refresh token: unattended "
-            "renewal is unavailable. Check your IAM Identity Center session policy."
-        )
+    if succeeded < len(target_tenants):
+        return ExitCode.PARTIAL_SUCCESS
     return ExitCode.SUCCESS
 
 
@@ -389,11 +497,15 @@ def _cmd_reset(ctx: Context) -> ExitCode:
             log.error("Failed to clear credentials: %s", e)
 
     log.info("Logging out of AWS SSO...")
-    try:
-        ctx.sso.logout()
-    except (ClientError, BotoCoreError) as e:
-        failures.append(f"SSO logout: {e}")
-        log.warning("Server-side SSO logout failed: %s", e)
+    sessions_to_logout = (
+        list(ctx.sso_by_tenant.values()) if ctx.sso_by_tenant else [ctx.sso]
+    )
+    for t_sso in sessions_to_logout:
+        try:
+            t_sso.logout()
+        except (ClientError, BotoCoreError) as e:
+            failures.append(f"SSO logout ({t_sso.start_url}): {e}")
+            log.warning("Server-side SSO logout failed (%s): %s", t_sso.start_url, e)
 
     log.info("Clearing AWS cache directories...")
     for cache_dir in (paths.sso_cache_dir(), paths.cli_cache_dir()):
@@ -474,6 +586,10 @@ def _cmd_add_profile(ctx: Context) -> ExitCode:
     from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
     batch_path = getattr(ctx.args, "profiles_json", None)
+    default_tenant_arg = (getattr(ctx.args, "tenant", None) or "").strip() or None
+    if default_tenant_arg:
+        ctx.config.get_tenant(default_tenant_arg)
+
     entries: list[dict] = []
 
     if batch_path:
@@ -491,12 +607,14 @@ def _cmd_add_profile(ctx: Context) -> ExitCode:
                 raise KeyfobError(
                     f"--profiles-json[{idx}] must be an object.", ExitCode.USAGE_ERROR
                 )
+            item_tenant = (str(item.get("tenant") or "").strip() or default_tenant_arg)
             entries.append(
                 {
                     "name": str(item.get("profile") or item.get("name") or "").strip(),
                     "account_id": str(item.get("account_id") or "").strip(),
                     "role": str(item.get("role_name") or item.get("role") or "").strip(),
                     "enabled": bool(item.get("enabled", True)),
+                    "tenant": item_tenant,
                 }
             )
     else:
@@ -508,11 +626,21 @@ def _cmd_add_profile(ctx: Context) -> ExitCode:
                 "Specify --name, --account-id, and --role (or pass --profiles-json).",
                 ExitCode.USAGE_ERROR,
             )
-        entries.append({"name": name, "account_id": account_id, "role": role, "enabled": True})
+        entries.append(
+            {
+                "name": name,
+                "account_id": account_id,
+                "role": role,
+                "enabled": True,
+                "tenant": default_tenant_arg,
+            }
+        )
 
     profiles = ctx.config.raw_data.setdefault("profiles", [])
     existing_names = {p.get("profile") for p in profiles}
     batch_names: set[str] = set()
+    multi = ctx.config.is_multi_tenant or isinstance(ctx.config.raw_data.get("tenants"), dict)
+    fallback_tenant = ctx.config.default_tenant_name
 
     for entry in entries:
         name = entry["name"]
@@ -529,23 +657,194 @@ def _cmd_add_profile(ctx: Context) -> ExitCode:
             raise KeyfobError(f"Invalid role name for '{name}'.", ExitCode.USAGE_ERROR)
         if name in existing_names or name in batch_names:
             raise KeyfobError(f"Profile {name} already exists.", ExitCode.USAGE_ERROR)
+        if entry["tenant"]:
+            ctx.config.get_tenant(entry["tenant"])
+        elif multi:
+            entry["tenant"] = fallback_tenant
         batch_names.add(name)
 
     for entry in entries:
-        profiles.append(
-            {
-                "profile": entry["name"],
-                "account_id": DoubleQuotedScalarString(entry["account_id"]),
-                "role_name": entry["role"],
-                "enabled": entry["enabled"],
-            }
-        )
+        prof_row: dict = {
+            "profile": entry["name"],
+            "account_id": DoubleQuotedScalarString(entry["account_id"]),
+            "role_name": entry["role"],
+            "enabled": entry["enabled"],
+        }
+        if entry["tenant"]:
+            prof_row["tenant"] = entry["tenant"]
+        profiles.append(prof_row)
 
     ctx.config.save()
     if len(entries) == 1:
         log.info("Added profile %s.", entries[0]["name"])
     else:
         log.info("Added %d profiles.", len(entries))
+    return ExitCode.SUCCESS
+
+
+def _cmd_add_tenant(ctx: Context) -> ExitCode:
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString
+
+    t_name = (ctx.args.name or "").strip()
+    start_url = (ctx.args.start_url or "").strip()
+    region = (ctx.args.region or "").strip()
+    session_name = (getattr(ctx.args, "session_name", None) or "").strip() or None
+    ca_path = (getattr(ctx.args, "ca_bundle_config", None) or "").strip() or None
+    disable_ca = getattr(ctx.args, "disable_ca_bundle", False)
+
+    if ca_path and disable_ca:
+        raise KeyfobError(
+            "Specify either --ca-bundle-config or --disable-ca-bundle, not both.",
+            ExitCode.USAGE_ERROR,
+        )
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", t_name):
+        raise KeyfobError(f"Invalid tenant name: {t_name!r}.", ExitCode.USAGE_ERROR)
+
+    ctx.config.ensure_multi_tenant_layout()
+    raw_tenants = ctx.config.raw_data["tenants"]
+    if t_name in raw_tenants:
+        raise KeyfobError(f"Tenant '{t_name}' already exists.", ExitCode.USAGE_ERROR)
+
+    resolved_session = session_name or default_session_name_for_tenant(t_name)
+    tenant_entry: dict = {
+        "sso_start_url": start_url,
+        "sso_region": region,
+        "sso_session_name": resolved_session,
+    }
+    if disable_ca:
+        tenant_entry["ca_bundle"] = False
+    elif ca_path:
+        tenant_entry["ca_bundle"] = ca_path
+
+    raw_tenants[t_name] = tenant_entry
+
+    # Optionally append profiles for this tenant in the same atomic save.
+    batch_path = getattr(ctx.args, "profiles_json", None)
+    added_count = 0
+    if batch_path:
+        try:
+            raw = json.loads(Path(batch_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise KeyfobError(f"Could not read --profiles-json: {e}", ExitCode.USAGE_ERROR) from e
+        if not isinstance(raw, list):
+            raise KeyfobError("--profiles-json must contain a JSON array.", ExitCode.USAGE_ERROR)
+        profiles = ctx.config.raw_data.setdefault("profiles", [])
+        existing_names = {p.get("profile") for p in profiles}
+        for item in raw:
+            if not isinstance(item, dict):
+                raise KeyfobError("--profiles-json entries must be objects.", ExitCode.USAGE_ERROR)
+            pname = str(item.get("profile") or item.get("name") or "").strip()
+            acct = str(item.get("account_id") or "").strip()
+            role = str(item.get("role_name") or item.get("role") or "").strip()
+            if pname in existing_names:
+                raise KeyfobError(f"Profile {pname} already exists.", ExitCode.USAGE_ERROR)
+            existing_names.add(pname)
+            profiles.append(
+                {
+                    "profile": pname,
+                    "tenant": t_name,
+                    "account_id": DoubleQuotedScalarString(acct),
+                    "role_name": role,
+                    "enabled": bool(item.get("enabled", True)),
+                }
+            )
+            added_count += 1
+
+    ctx.config.save()
+    log.info("Added SSO tenant '%s' (%s, %d profile(s)).", t_name, start_url, added_count)
+    return ExitCode.SUCCESS
+
+
+def _cmd_remove_tenant(ctx: Context) -> ExitCode:
+    target = (ctx.args.name or "").strip()
+    tenant = ctx.config.get_tenant(target)
+    if len(ctx.config.tenants) <= 1:
+        raise KeyfobError(
+            "Cannot remove the only configured SSO tenant.", ExitCode.USAGE_ERROR
+        )
+
+    raw_tenants = ctx.config.raw_data.get("tenants")
+    if not isinstance(raw_tenants, dict) or target not in raw_tenants:
+        raise KeyfobError(f"Tenant '{target}' not found.", ExitCode.USAGE_ERROR)
+
+    profiles = ctx.config.raw_data.get("profiles", [])
+    removed_names = {
+        p.get("profile")
+        for p in profiles
+        if (p.get("tenant") or ctx.config.default_tenant_name) == target and p.get("profile")
+    }
+    ctx.config.raw_data["profiles"] = [
+        p for p in profiles if p.get("profile") not in removed_names
+    ]
+    raw_tenants.pop(target, None)
+
+    if ctx.config.default_profile in removed_names:
+        ctx.config.raw_data.pop("default_profile", None)
+        creds = ctx.aws_mgr.read_credentials()
+        if ctx.aws_mgr.sync_default_credentials(creds, None):
+            ctx.aws_mgr.write_credentials(creds)
+
+    ctx.config.save()
+
+    remaining_sessions = {t.sso_session_name for t in ctx.config.tenants}
+    ctx.aws_mgr.cleanup_aws_files(
+        remove_profiles=removed_names,
+        deduplicate=False,
+        prune_orphaned_sso_sessions=True,
+        managed_session_names=remaining_sessions,
+    )
+    log.info(
+        "Removed tenant '%s' (%s) and %d profile(s).",
+        target,
+        tenant.sso_session_name,
+        len(removed_names),
+    )
+    return ExitCode.SUCCESS
+
+
+def _cmd_set_ca_bundle(ctx: Context) -> ExitCode:
+    tenant_name = (getattr(ctx.args, "tenant", None) or "").strip() or None
+    path_val = (getattr(ctx.args, "path", None) or "").strip() or None
+    disable = getattr(ctx.args, "disable", False)
+    inherit = getattr(ctx.args, "inherit", False)
+
+    chosen = sum(bool(x) for x in (path_val, disable, inherit))
+    if chosen != 1:
+        raise KeyfobError(
+            "Specify exactly one of --path PATH, --disable, or --inherit.",
+            ExitCode.USAGE_ERROR,
+        )
+
+    if tenant_name is None:
+        if inherit:
+            raise KeyfobError("--inherit is only valid with --tenant.", ExitCode.USAGE_ERROR)
+        if disable:
+            ctx.config.raw_data.pop("ca_bundle", None)
+            ctx.config.save()
+            log.info("Cleared global ca_bundle setting.")
+        else:
+            ctx.config.raw_data["ca_bundle"] = path_val
+            ctx.config.save()
+            log.info("Set global ca_bundle to %s.", path_val)
+        return ExitCode.SUCCESS
+
+    ctx.config.get_tenant(tenant_name)
+    if not isinstance(ctx.config.raw_data.get("tenants"), dict):
+        ctx.config.ensure_multi_tenant_layout(primary_name=tenant_name)
+    t_cfg = ctx.config.raw_data["tenants"][tenant_name]
+
+    if inherit:
+        t_cfg.pop("ca_bundle", None)
+        ctx.config.save()
+        log.info("Tenant '%s' now inherits global ca_bundle.", tenant_name)
+    elif disable:
+        t_cfg["ca_bundle"] = False
+        ctx.config.save()
+        log.info("Disabled custom ca_bundle for tenant '%s' (uses standard public roots).", tenant_name)
+    else:
+        t_cfg["ca_bundle"] = path_val
+        ctx.config.save()
+        log.info("Set ca_bundle for tenant '%s' to %s.", tenant_name, path_val)
     return ExitCode.SUCCESS
 
 
@@ -623,7 +922,11 @@ def _cmd_get_credentials(ctx: Context) -> ExitCode:
     target = next((p for p in profiles if p.get("profile") == ctx.args.profile), None)
     if not target:
         raise KeyfobError(f"Profile {ctx.args.profile} not found", ExitCode.USAGE_ERROR)
-    ctx.cred_mgr.print_credential_process(str(target["account_id"]), target["role_name"])
+    t_name = target.get("tenant") or getattr(ctx.config, "default_tenant_name", None)
+    cred_mgr = (
+        (ctx.cred_mgr_by_tenant or {}).get(t_name, ctx.cred_mgr) if t_name else ctx.cred_mgr
+    )
+    cred_mgr.print_credential_process(str(target["account_id"]), target["role_name"])
     return ExitCode.SUCCESS
 
 
@@ -634,7 +937,11 @@ def _expiry_iso(expiration_ms: int) -> str:
 
 def _select_profiles(ctx: Context) -> list:
     requested = getattr(ctx.args, "profile", None)
+    tenant_filter = getattr(ctx.args, "tenant", None)
+
     if not requested:
+        if tenant_filter:
+            return ctx.config.get_profiles(only_enabled=True, tenant=tenant_filter)
         return ctx.config.get_profiles(only_enabled=True)
 
     all_profiles = ctx.config.get_profiles(only_enabled=False)
@@ -644,7 +951,12 @@ def _select_profiles(ctx: Context) -> list:
         raise KeyfobError(
             f"Unknown profile(s): {', '.join(sorted(unknown))}", ExitCode.USAGE_ERROR
         )
-    return [p for p in all_profiles if p.get("profile") in set(requested)]
+    selected = [p for p in all_profiles if p.get("profile") in set(requested)]
+    if tenant_filter:
+        default_t = getattr(ctx.config, "default_tenant_name", "default")
+        ctx.config.get_tenant(tenant_filter)
+        selected = [p for p in selected if (p.get("tenant") or default_t) == tenant_filter]
+    return selected
 
 
 def _cmd_renew(ctx: Context) -> ExitCode:
@@ -655,9 +967,11 @@ def _cmd_renew(ctx: Context) -> ExitCode:
             log.info("[dry-run] no enabled profiles; nothing would be renewed.")
         else:
             for p in profiles:
+                t_tag = f" [{p['tenant']}]" if p.get("tenant") else ""
                 log.info(
-                    "[dry-run] would renew %s (%s/%s)",
+                    "[dry-run] would renew %s%s (%s/%s)",
                     p.get("profile"),
+                    t_tag,
                     p.get("account_id"),
                     p.get("role_name"),
                 )
@@ -668,31 +982,78 @@ def _cmd_renew(ctx: Context) -> ExitCode:
         )
         return ExitCode.SUCCESS
 
-    ctx.aws_mgr.update_config(
-        ctx.config.sso_start_url,
-        ctx.config.sso_region,
-        profiles,
-        ctx.config.sso_session_name,
-    )
+    has_multi_ctx = bool(ctx.sso_by_tenant) and hasattr(ctx.config, "tenants")
+    if has_multi_ctx:
+        # Preserve every enabled profile (plus any explicitly requested disabled profile)
+        # in ~/.aws/config so renewing one tenant/profile does not drop others.
+        all_enabled = ctx.config.get_profiles(only_enabled=True)
+        seen_names = {p.get("profile") for p in all_enabled}
+        config_profiles = list(all_enabled) + [
+            p for p in profiles if p.get("profile") not in seen_names
+        ]
+        ctx.aws_mgr.update_config_tenants(ctx.config.tenants, config_profiles)
+    else:
+        ctx.aws_mgr.update_config(
+            ctx.config.sso_start_url,
+            ctx.config.sso_region,
+            profiles,
+            ctx.config.sso_session_name,
+        )
 
     if not profiles:
         log.info("No enabled profiles.")
         return ExitCode.SUCCESS
 
-    ctx.sso.ensure_fresh()
+    results: dict = {}
+    errors: dict = {}
+    sso_login_blocked_tenants: list[str] = []
 
-    if not ctx.sso.is_token_valid():
-        if getattr(ctx.args, "non_interactive", False):
-            raise KeyfobError(
-                "SSO session expired and cannot be refreshed silently; sign in again.",
-                ExitCode.SSO_LOGIN_REQUIRED,
-            )
-        log.info("SSO token invalid, initiating login...")
-        if not ctx.sso.sso_login(profiles[0].get("profile")):
-            raise KeyfobError("Login failed", ExitCode.SSO_LOGIN_REQUIRED)
+    if has_multi_ctx:
+        default_t = ctx.config.default_tenant_name
+        grouped: dict[str, list[dict]] = {}
+        for p in profiles:
+            t_name = p.get("tenant") or default_t
+            grouped.setdefault(t_name, []).append(p)
 
-    log.info("Fetching STS credentials...")
-    results, errors = ctx.cred_mgr.fetch_all(profiles)
+        for t_name, t_profiles in grouped.items():
+            t_sso = ctx.sso_by_tenant[t_name]  # type: ignore[index]
+            t_cred_mgr = (ctx.cred_mgr_by_tenant or {}).get(t_name) or CredentialsManager(t_sso)
+
+            t_sso.ensure_fresh()
+            if not t_sso.is_token_valid():
+                if getattr(ctx.args, "non_interactive", False):
+                    sso_login_blocked_tenants.append(t_name)
+                    for p in t_profiles:
+                        errors[p["profile"]] = (
+                            f"SSO session for tenant '{t_name}' expired; sign in required."
+                        )
+                    continue
+                log.info("[%s] SSO token invalid, initiating login...", t_name)
+                if not t_sso.sso_login(t_profiles[0].get("profile")):
+                    sso_login_blocked_tenants.append(t_name)
+                    for p in t_profiles:
+                        errors[p["profile"]] = f"SSO login failed for tenant '{t_name}'."
+                    continue
+
+            log.info("[%s] Fetching STS credentials for %d profile(s)...", t_name, len(t_profiles))
+            t_results, t_errors = t_cred_mgr.fetch_all(t_profiles)
+            results.update(t_results)
+            errors.update(t_errors)
+    else:
+        ctx.sso.ensure_fresh()
+
+        if not ctx.sso.is_token_valid():
+            if getattr(ctx.args, "non_interactive", False):
+                raise KeyfobError(
+                    "SSO session expired and cannot be refreshed silently; sign in again.",
+                    ExitCode.SSO_LOGIN_REQUIRED,
+                )
+            log.info("SSO token invalid, initiating login...")
+            if not ctx.sso.sso_login(profiles[0].get("profile")):
+                raise KeyfobError("Login failed", ExitCode.SSO_LOGIN_REQUIRED)
+
+        log.info("Fetching STS credentials...")
+        results, errors = ctx.cred_mgr.fetch_all(profiles)
 
     creds = ctx.aws_mgr.read_credentials()
     for profile_name, cred in results.items():
@@ -721,6 +1082,8 @@ def _cmd_renew(ctx: Context) -> ExitCode:
     if errors:
         for name, message in sorted(errors.items()):
             log.error("  %s: %s", name, message)
+        if not results and sso_login_blocked_tenants:
+            return ExitCode.SSO_LOGIN_REQUIRED
         return ExitCode.PARTIAL_SUCCESS if results else ExitCode.FAILURE
     return ExitCode.SUCCESS
 
@@ -730,13 +1093,13 @@ def _run_cleanup(args, config_path: Path) -> ExitCode:
     aws_mgr = AWSFilesManager()
     config: AccountsConfig | None = None
     managed_profiles: list[dict] = []
-    session_name = DEFAULT_SSO_SESSION_NAME
+    session_names: set[str] = {DEFAULT_SSO_SESSION_NAME}
 
     if config_path.exists():
         try:
             config = AccountsConfig(config_path)
             managed_profiles = config.get_profiles(only_enabled=False)
-            session_name = config.sso_session_name
+            session_names = {t.sso_session_name for t in config.tenants}
         except KeyfobError:
             config = None
 
@@ -749,7 +1112,7 @@ def _run_cleanup(args, config_path: Path) -> ExitCode:
     if getattr(args, "list", False) or not has_action:
         report = aws_mgr.inspect_aws_profiles(
             managed_profiles=managed_profiles,
-            managed_session_name=session_name,
+            managed_session_names=session_names,
         )
         if getattr(args, "json", False):
             print(json.dumps(report, indent=2))
@@ -788,7 +1151,7 @@ def _run_cleanup(args, config_path: Path) -> ExitCode:
 
     report = aws_mgr.inspect_aws_profiles(
         managed_profiles=managed_profiles,
-        managed_session_name=session_name,
+        managed_session_names=session_names,
     )
 
     targets: set[str] = set()
@@ -826,7 +1189,7 @@ def _run_cleanup(args, config_path: Path) -> ExitCode:
             remove_profiles=targets,
             deduplicate=deduplicate,
             prune_orphaned_sso_sessions=prune_sessions,
-            managed_session_name=session_name,
+            managed_session_names=session_names,
             dry_run=True,
         )
         if not preview["changed"]:
@@ -859,7 +1222,7 @@ def _run_cleanup(args, config_path: Path) -> ExitCode:
             remove_profiles=targets,
             deduplicate=deduplicate,
             prune_orphaned_sso_sessions=prune_sessions,
-            managed_session_name=session_name,
+            managed_session_names=session_names,
             dry_run=dry_run,
         )
         # Keep accounts.yaml in sync if the user explicitly removed a managed profile.
@@ -945,6 +1308,9 @@ HANDLERS: dict[str, Callable[[Context], ExitCode]] = {
     "disable": _cmd_enable_disable,
     "add-profile": _cmd_add_profile,
     "remove-profile": _cmd_remove_profile,
+    "add-tenant": _cmd_add_tenant,
+    "remove-tenant": _cmd_remove_tenant,
+    "set-ca-bundle": _cmd_set_ca_bundle,
     "set-default": _cmd_set_default,
     "get-credentials": _cmd_get_credentials,
     "doctor": _cmd_doctor,
@@ -961,6 +1327,9 @@ _MUTATING_COMMANDS = frozenset(
         "disable",
         "add-profile",
         "remove-profile",
+        "add-tenant",
+        "remove-tenant",
+        "set-ca-bundle",
         "set-default",
         "login",
         "init",
@@ -1020,16 +1389,37 @@ def main():
             sys.exit(_run_cleanup(args, config_path))
 
         config = AccountsConfig(config_path)
-        sso = SSOSession(
-            config.sso_start_url, config.sso_region, config.sso_session_name
-        )
+        sso_by_tenant: dict[str, SSOSession] = {}
+        cred_mgr_by_tenant: dict[str, CredentialsManager] = {}
+        for tenant in config.tenants:
+            t_trust = resolve_trust_for_tenant(
+                tenant_ca_bundle=tenant.ca_bundle,
+                tenant_ca_bundle_mode=tenant.ca_bundle_mode,
+                global_ca_bundle=config.ca_bundle,
+                bundle_override=ca_bundle_arg,
+                no_bundle=no_ca_bundle_arg,
+            )
+            log.debug("Tenant '%s' TLS trust: %s", tenant.name, t_trust.describe())
+            t_sso = SSOSession(
+                tenant.sso_start_url,
+                tenant.sso_region,
+                tenant.sso_session_name,
+                verify=t_trust.boto_verify,
+            )
+            sso_by_tenant[tenant.name] = t_sso
+            cred_mgr_by_tenant[tenant.name] = CredentialsManager(t_sso)
+
+        primary_name = config.default_tenant_name
+        sso = sso_by_tenant[primary_name]
         aws_mgr = AWSFilesManager()
         ctx = Context(
             args=args,
             config=config,
             sso=sso,
             aws_mgr=aws_mgr,
-            cred_mgr=CredentialsManager(sso),
+            cred_mgr=cred_mgr_by_tenant[primary_name],
+            sso_by_tenant=sso_by_tenant,
+            cred_mgr_by_tenant=cred_mgr_by_tenant,
         )
 
         if args.command in _MUTATING_COMMANDS:

@@ -13,10 +13,14 @@ public enum ActiveOperation: Equatable {
     case renewingAll
     case renewingProfile(String)
     case signingIn
+    case signingInTenant(String)
     case resetting
     case updatingProfiles
     case addingProfile(String)
     case removingProfile(String)
+    case addingTenant(String)
+    case removingTenant(String)
+    case updatingCABundle
     case settingDefault(String?)
     case runningDoctor
     case discoveringAccounts
@@ -28,10 +32,14 @@ public enum ActiveOperation: Equatable {
         case .renewingAll: return "Renewing..."
         case .renewingProfile(let name): return "Renewing \(name)..."
         case .signingIn: return "Signing in..."
+        case .signingInTenant(let t): return "Signing in (\(t))..."
         case .resetting: return "Resetting..."
         case .updatingProfiles: return "Updating..."
         case .addingProfile: return "Adding..."
         case .removingProfile: return "Removing..."
+        case .addingTenant: return "Adding tenant..."
+        case .removingTenant: return "Removing tenant..."
+        case .updatingCABundle: return "Updating TLS..."
         case .settingDefault: return "Switching..."
         case .runningDoctor: return "Diagnosing..."
         case .discoveringAccounts: return "Discovering..."
@@ -45,10 +53,14 @@ public enum ActiveOperation: Equatable {
         case .renewingAll: return "Renewing all enabled profiles..."
         case .renewingProfile(let name): return "Renewing profile '\(name)'..."
         case .signingIn: return "Waiting for AWS SSO browser sign-in..."
+        case .signingInTenant(let t): return "Waiting for AWS SSO browser sign-in (\(t))..."
         case .resetting: return "Clearing local AWS credentials and caches..."
         case .updatingProfiles: return "Updating profile configuration..."
         case .addingProfile(let name): return "Adding profile '\(name)'..."
         case .removingProfile(let name): return "Removing profile '\(name)'..."
+        case .addingTenant(let name): return "Adding SSO tenant '\(name)'..."
+        case .removingTenant(let name): return "Removing SSO tenant '\(name)'..."
+        case .updatingCABundle: return "Updating TLS CA bundle configuration..."
         case .settingDefault(let name):
             if let name = name { return "Setting AWS [default] to '\(name)'..." }
             return "Clearing AWS [default] profile..."
@@ -64,16 +76,62 @@ public enum ActiveOperation: Equatable {
         case .renewingAll: return "Cancel Renewal"
         case .renewingProfile(let name): return "Cancel \(name) Renewal"
         case .signingIn: return "Cancel Sign-In"
+        case .signingInTenant(let t): return "Cancel \(t) Sign-In"
         case .resetting: return "Cancel Reset"
         case .updatingProfiles: return "Cancel Update"
         case .addingProfile: return "Cancel Add Profile"
         case .removingProfile: return "Cancel Remove"
+        case .addingTenant: return "Cancel Add Tenant"
+        case .removingTenant: return "Cancel Remove Tenant"
+        case .updatingCABundle: return "Cancel TLS Update"
         case .settingDefault: return "Cancel Switch"
         case .runningDoctor: return "Cancel Diagnostics"
         case .discoveringAccounts: return "Cancel Discovery"
         case .savingConfig: return "Cancel Save"
         case .cleaningUpAWSFiles: return "Cancel Cleanup"
         }
+    }
+}
+
+public struct TenantStatus: Identifiable, Equatable {
+    public var id: String { name }
+    public let name: String
+    public let startUrl: String
+    public let region: String
+    public let sessionName: String
+    public var status: HealthStatus
+    public var expiresAt: Date?
+    public var remainingStr: String
+    public var refreshable: Bool
+    public var caBundle: String?
+    public var caBundleMode: String
+
+    public var needsBrowserLogin: Bool {
+        (status == .expired || status == .missing) && !refreshable
+    }
+
+    public init(
+        name: String,
+        startUrl: String,
+        region: String,
+        sessionName: String,
+        status: HealthStatus,
+        expiresAt: Date?,
+        remainingStr: String,
+        refreshable: Bool,
+        caBundle: String? = nil,
+        caBundleMode: String = "inherit"
+    ) {
+        self.name = name
+        self.startUrl = startUrl
+        self.region = region
+        self.sessionName = sessionName
+        self.status = status
+        self.expiresAt = expiresAt
+        self.remainingStr = remainingStr
+        self.refreshable = refreshable
+        self.caBundle = caBundle
+        self.caBundleMode = caBundleMode
     }
 }
 
@@ -86,6 +144,27 @@ public struct ProfileInfo: Identifiable, Equatable {
     public var expirationDate: Date?
     public var expirationStr: String
     public var status: HealthStatus
+    public var tenant: String
+
+    public init(
+        name: String,
+        accountId: String,
+        roleName: String,
+        enabled: Bool,
+        expirationDate: Date?,
+        expirationStr: String,
+        status: HealthStatus,
+        tenant: String = "default"
+    ) {
+        self.name = name
+        self.accountId = accountId
+        self.roleName = roleName
+        self.enabled = enabled
+        self.expirationDate = expirationDate
+        self.expirationStr = expirationStr
+        self.status = status
+        self.tenant = tenant
+    }
 }
 
 public struct DoctorCheck: Decodable, Identifiable, Equatable {
@@ -178,6 +257,8 @@ public struct StatusData: Equatable {
     public var ssoExpiresAt: Date?
     public var ssoStatus: HealthStatus
     public var ssoRemainingStr: String
+    public var tenants: [TenantStatus]
+    public var globalCABundle: String?
     public var defaultProfile: String?
     public var profiles: [ProfileInfo]
     public var overallStatus: HealthStatus
@@ -189,9 +270,25 @@ public struct StatusData: Equatable {
     /// True when accounts.yaml has not been created yet (triggers first-run setup UI).
     public var configMissing: Bool
 
+    public var isMultiTenant: Bool { tenants.count > 1 }
+
+    public var tenantsNeedingLogin: [TenantStatus] {
+        tenants.filter(\.needsBrowserLogin)
+    }
+
     public var needsBrowserLogin: Bool {
         guard isKnown, errorReason == nil, !configMissing else { return false }
+        if !tenants.isEmpty {
+            return !tenantsNeedingLogin.isEmpty
+        }
         return (ssoStatus == .expired || ssoStatus == .missing) && !ssoRefreshable
+    }
+
+    public var hasAnyValidOrRefreshableTenant: Bool {
+        if !tenants.isEmpty {
+            return tenants.contains { !$0.needsBrowserLogin }
+        }
+        return !needsBrowserLogin
     }
 
     public init() {
@@ -200,6 +297,8 @@ public struct StatusData: Equatable {
         self.ssoExpiresAt = nil
         self.ssoStatus = .missing
         self.ssoRemainingStr = "Checking..."
+        self.tenants = []
+        self.globalCABundle = nil
         self.defaultProfile = nil
         self.profiles = []
         self.overallStatus = .missing
@@ -222,7 +321,14 @@ public struct StatusData: Equatable {
 
     public func nextExpiration(now: Date = Date()) -> (label: String, date: Date)? {
         var candidates: [(String, Date)] = []
-        if let ssoExp = ssoExpiresAt, ssoExp > now {
+        if !tenants.isEmpty {
+            let multi = tenants.count > 1
+            for t in tenants {
+                if let exp = t.expiresAt, exp > now {
+                    candidates.append((multi ? "SSO (\(t.name))" : "SSO session", exp))
+                }
+            }
+        } else if let ssoExp = ssoExpiresAt, ssoExp > now {
             candidates.append(("SSO session", ssoExp))
         }
         for p in profiles where p.enabled {

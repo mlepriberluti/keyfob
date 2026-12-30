@@ -86,23 +86,51 @@ keyfob status
 
 | Command | Description |
 |---|---|
-| `keyfob discover --start-url URL --region REGION [--refresh] [--json]` | Sign in (if needed) and list accessible AWS accounts and roles (cached locally for 24h; pass `--refresh` to re-fetch live) |
+| `keyfob discover [--tenant T] [--start-url URL --region REGION] [--refresh] [--json]` | Sign in (if needed) and list accessible AWS accounts and roles (cached per tenant for 24h; pass `--refresh` to re-fetch live) |
 | `keyfob init --start-url URL --region REGION [--profiles-json FILE] [--force]` | Create or overwrite `accounts.yaml` |
-| `keyfob status [--json]` | Show SSO session state, active `[default]` profile, and per-profile expiration |
-| `keyfob renew [--profile A B] [--dry-run]` | Refresh SSO token if needed and write temporary credentials to `~/.aws/credentials` (mirroring `default_profile` to `[default]` if set) |
+| `keyfob add-tenant --name T --start-url URL --region REGION [--ca-bundle-config PEM \| --disable-ca-bundle]` | Add another IAM Identity Center tenant (preserving existing tenants and profiles) |
+| `keyfob remove-tenant T` | Remove an SSO tenant and its profiles from `accounts.yaml` and AWS CLI files |
+| `keyfob set-ca-bundle [--tenant T] (--path PEM \| --disable \| --inherit)` | Configure global or per-tenant custom CA bundle verification |
+| `keyfob status [--json]` | Show SSO session state across all tenants, active `[default]` profile, and per-profile expiration |
+| `keyfob renew [--tenant T] [--profile A B] [--dry-run]` | Refresh SSO tokens and write temporary credentials to `~/.aws/credentials` (mirroring `default_profile` to `[default]` if set) |
 | `keyfob set-default <profile>` / `keyfob set-default --clear` | Mirror a profile's credentials into AWS `[default]` (or stop managing `[default]`) |
-| `keyfob login` | Force an interactive browser SSO login |
+| `keyfob login [--tenant T]` | Force an interactive browser SSO login (for one tenant or all expired tenants) |
 | `keyfob enable A B` / `keyfob disable A B` | Enable or disable profiles in `accounts.yaml` |
-| `keyfob add-profile --name N --account-id ID --role R` | Add a profile (or batch-append with `--profiles-json FILE`) to `accounts.yaml` |
+| `keyfob add-profile --name N --account-id ID --role R [--tenant T]` | Add a profile (or batch-append with `--profiles-json FILE`) to `accounts.yaml` |
 | `keyfob remove-profile A [B ...]` | Remove profile(s) from `accounts.yaml`, `~/.aws/config`, and `~/.aws/credentials` |
 | `keyfob cleanup --list \| --duplicates \| --unmanaged \| --remove A [...]` | Inspect and safely remove unmanaged/duplicate profiles, repeated sections, and orphaned `[sso-session]` blocks across `~/.aws/config` and `~/.aws/credentials` (auto-backs up to `~/.keyfob/backups/`; supports `--dry-run`) |
 | `keyfob get-credentials --profile A` | Emit JSON for AWS `credential_process` |
 | `keyfob reset [--yes]` | Clear local credentials, backups, discovery cache, and SSO token caches |
 | `keyfob doctor [--json]` | Check Python, config, permissions, SSO refresh token, and TLS posture |
 
-### Corporate TLS proxies
+### Multiple SSO tenants & corporate TLS proxies
 
-If you sit behind a TLS-inspecting proxy, you can configure a custom root CA PEM via `ca_bundle:` in `accounts.yaml`, `AWS_CA_BUNDLE`, or `--ca-bundle /path/to/ca.pem`. `keyfob` merges it with standard public roots so both intercepted and direct AWS endpoints verify cleanly, and refuses to fall back to unverified TLS. Pass `--no-ca-bundle` to ignore any configured bundle.
+`keyfob` supports both single-tenant and multi-tenant `accounts.yaml` layouts (add a second tenant via `keyfob add-tenant` or **Settings → Tenants & TLS → Add SSO Tenant…**):
+
+```yaml
+ca_bundle: /path/to/corp-root.pem   # optional global default CA bundle
+tenants:
+  work:
+    sso_start_url: https://org-a.awsapps.com/start
+    sso_region: eu-west-1           # inherits global ca_bundle
+  personal:
+    sso_start_url: https://org-b.awsapps.com/start
+    sso_region: us-east-1
+    ca_bundle: false                # opt out of global ca_bundle (use standard public roots)
+profiles:
+  - profile: work-dev
+    tenant: work
+    account_id: "111111111111"
+    role_name: PowerUserAccess
+    enabled: true
+  - profile: personal-lab
+    tenant: personal
+    account_id: "222222222222"
+    role_name: AdministratorAccess
+    enabled: true
+```
+
+Each tenant maintains its own `[sso-session ...]` block in `~/.aws/config`, its own refresh token cache, and its own 24h discovery cache. Custom CA bundles can be scoped globally (`ca_bundle:` at top level), per-tenant (`ca_bundle: /path/to/tenant.pem`), or disabled per-tenant (`ca_bundle: false`). `keyfob` merges custom PEMs with standard public roots and refuses to fall back to unverified TLS. Pass `--ca-bundle PATH` or `--no-ca-bundle` to override for a single run.
 
 ## macOS Menu-Bar App (`Keyfob.app`)
 

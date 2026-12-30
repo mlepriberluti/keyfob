@@ -126,12 +126,14 @@ def test_discover_accounts_cached_reuses_fresh_cache_and_respects_refresh(
 
     # Expired TTL misses the cache.
     stale_payload = json.loads(cache_file.read_text())
-    stale_payload["cached_at"] = (
+    stale_ts = (
         (datetime.now(timezone.utc) - timedelta(hours=48))
         .replace(microsecond=0)
         .isoformat()
         .replace("+00:00", "Z")
     )
+    for entry in stale_payload["tenants"].values():
+        entry["cached_at"] = stale_ts
     cache_file.write_text(json.dumps(stale_payload))
     assert (
         read_discovery_cache("https://example.awsapps.com/start", "eu-west-1", ttl_seconds=3600)

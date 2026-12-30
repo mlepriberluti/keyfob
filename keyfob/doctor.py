@@ -99,8 +99,12 @@ def _check_config(config_path: Path) -> Check:
         config = AccountsConfig(config_path)
         count = len(config.get_profiles())
         enabled = len(config.get_profiles(only_enabled=True))
+        t_count = len(config.tenants)
+        tenant_note = f", {t_count} tenants" if t_count > 1 else ""
         return Check(
-            "accounts.yaml", True, f"{count} profiles ({enabled} enabled) at {config_path}"
+            "accounts.yaml",
+            True,
+            f"{count} profiles ({enabled} enabled{tenant_note}) at {config_path}",
         )
     except Exception as e:
         return Check("accounts.yaml", False, str(e).replace("\n", " "))
@@ -141,42 +145,59 @@ def _check_unattended_renewal(config_path: Path) -> list[Check]:
     except Exception as e:
         return [Check("SSO session", False, f"cannot read config: {e}", fatal=False)]
 
-    session_name = config.sso_session_name
     aws_config = paths.aws_config_file()
     config_text = aws_config.read_text() if aws_config.exists() else ""
+    multi = config.is_multi_tenant
 
-    if f"[sso-session {session_name}]" in config_text:
-        checks.append(
-            Check("SSO session", True, f"[sso-session {session_name}] present in {aws_config}")
-        )
-    else:
-        checks.append(
-            Check(
-                "SSO session",
-                False,
-                f"no [sso-session {session_name}] in {aws_config} — run `keyfob renew` to write it",
-                fatal=False,
-            )
-        )
+    for tenant in config.tenants:
+        label_suffix = f" ({tenant.name})" if multi else ""
+        session_name = tenant.sso_session_name
 
-    sso = SSOSession(config.sso_start_url, config.sso_region, session_name)
-    if not sso.get_token_path().exists():
-        checks.append(
-            Check("Unattended renewal", False, "no cached token — sign in once", fatal=False)
-        )
-    elif sso.can_refresh():
-        checks.append(
-            Check("Unattended renewal", True, "cached token carries a usable refresh token")
-        )
-    else:
-        checks.append(
-            Check(
-                "Unattended renewal",
-                False,
-                "cached token has no refresh token — run `keyfob reset --yes && keyfob login`",
-                fatal=False,
+        if f"[sso-session {session_name}]" in config_text:
+            checks.append(
+                Check(
+                    f"SSO session{label_suffix}",
+                    True,
+                    f"[sso-session {session_name}] present in {aws_config}",
+                )
             )
-        )
+        else:
+            checks.append(
+                Check(
+                    f"SSO session{label_suffix}",
+                    False,
+                    f"no [sso-session {session_name}] in {aws_config} — run `keyfob renew` to write it",
+                    fatal=False,
+                )
+            )
+
+        sso = SSOSession(tenant.sso_start_url, tenant.sso_region, session_name)
+        if not sso.get_token_path().exists():
+            checks.append(
+                Check(
+                    f"Unattended renewal{label_suffix}",
+                    False,
+                    "no cached token — sign in once",
+                    fatal=False,
+                )
+            )
+        elif sso.can_refresh():
+            checks.append(
+                Check(
+                    f"Unattended renewal{label_suffix}",
+                    True,
+                    "cached token carries a usable refresh token",
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    f"Unattended renewal{label_suffix}",
+                    False,
+                    "cached token has no refresh token — run `keyfob reset --yes && keyfob login`",
+                    fatal=False,
+                )
+            )
     return checks
 
 
@@ -205,6 +226,36 @@ def _check_tls(
         checks.append(Check("TLS trust", exists, trust.describe() + ("" if exists else " (MISSING)")))
     else:
         checks.append(Check("TLS trust", True, trust.describe()))
+
+    if config_path and config_path.exists():
+        try:
+            from .cabundle import resolve_trust_for_tenant
+            from .config import AccountsConfig
+
+            cfg = AccountsConfig(config_path)
+            if cfg.is_multi_tenant:
+                for tenant in cfg.tenants:
+                    t_trust = resolve_trust_for_tenant(
+                        tenant_ca_bundle=tenant.ca_bundle,
+                        tenant_ca_bundle_mode=tenant.ca_bundle_mode,
+                        global_ca_bundle=cfg.ca_bundle,
+                        bundle_override=bundle_override,
+                        no_bundle=no_bundle,
+                    )
+                    t_ok = True
+                    if tenant.ca_bundle_mode == "custom" and tenant.ca_bundle:
+                        t_ok = os.path.exists(
+                            os.path.expandvars(os.path.expanduser(tenant.ca_bundle))
+                        )
+                    checks.append(
+                        Check(
+                            f"TLS trust ({tenant.name})",
+                            t_ok,
+                            t_trust.describe() + ("" if t_ok else f" ({tenant.ca_bundle} MISSING)"),
+                        )
+                    )
+        except Exception:
+            pass
 
     if truststore_is_injected():
         checks.append(

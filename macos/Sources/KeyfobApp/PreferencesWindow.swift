@@ -6,6 +6,7 @@ import Combine
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General"
     case autoRenew = "Auto-Renew & Alerts"
+    case tenants = "Tenants & TLS"
     case advanced = "Advanced"
 
     var id: String { rawValue }
@@ -14,6 +15,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 final class PreferencesViewModel: ObservableObject {
     @Published var selectedTab: SettingsTab = .general
     @Published var launchAtLoginError: String? = nil
+    @Published var tenantError: String? = nil
 }
 
 struct PreferencesView: View {
@@ -23,15 +25,21 @@ struct PreferencesView: View {
     @ObservedObject var vm: PreferencesViewModel
 
     let onChooseCLI: () -> Void
+    let onChooseCABundle: (String?) -> Void
+    let onConfirmRemoveTenant: (String) -> Void
     let onResetCredentials: () -> Void
 
     init(
         vm: PreferencesViewModel,
         onChooseCLI: @escaping () -> Void,
+        onChooseCABundle: @escaping (String?) -> Void = { _ in },
+        onConfirmRemoveTenant: @escaping (String) -> Void = { _ in },
         onResetCredentials: @escaping () -> Void
     ) {
         self.vm = vm
         self.onChooseCLI = onChooseCLI
+        self.onChooseCABundle = onChooseCABundle
+        self.onConfirmRemoveTenant = onConfirmRemoveTenant
         self.onResetCredentials = onResetCredentials
     }
 
@@ -64,13 +72,15 @@ struct PreferencesView: View {
                     generalTab
                 case .autoRenew:
                     autoRenewTab
+                case .tenants:
+                    tenantsAndTLSTab
                 case .advanced:
                     advancedTab
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 550, height: 545)
+        .frame(width: 580, height: 545)
     }
 
     private var generalTab: some View {
@@ -201,6 +211,124 @@ struct PreferencesView: View {
         .formStyle(.grouped)
     }
 
+    private var tenantsAndTLSTab: some View {
+        let globalCA = backend.currentStatus.globalCABundle
+        let tenants = backend.currentStatus.tenants
+
+        return Form {
+            Section("Global CA Bundle") {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Default custom CA bundle")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text(globalCA.map { ConfigManager.abbreviateHomePath($0) } ?? "None (standard public roots)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                    Spacer()
+                    if globalCA != nil {
+                        Button("Clear") {
+                            backend.setCABundle(tenant: nil, mode: "none")
+                        }
+                        .controlSize(.small)
+                        .disabled(backend.isRunningOperation)
+                    }
+                    Button("Choose…") {
+                        onChooseCABundle(nil)
+                    }
+                    .controlSize(.small)
+                    .disabled(backend.isRunningOperation)
+                }
+                Text("Applies to all tenants set to Inherit Global. Individual tenants can override or opt out below.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Section("AWS IAM Identity Center Tenants") {
+                if tenants.isEmpty {
+                    Text("No SSO tenants configured yet.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(tenants) { tenant in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(tenant.name)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                    Text("\(tenant.startUrl) · \(tenant.region)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                Menu {
+                                    Button("Inherit global CA bundle") {
+                                        backend.setCABundle(tenant: tenant.name, mode: "inherit")
+                                    }
+                                    Button("Custom CA bundle PEM…") {
+                                        onChooseCABundle(tenant.name)
+                                    }
+                                    Button("Standard public roots only") {
+                                        backend.setCABundle(tenant: tenant.name, mode: "none")
+                                    }
+                                } label: {
+                                    Text(caLabel(for: tenant))
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
+                                .disabled(backend.isRunningOperation)
+
+                                if tenants.count > 1 {
+                                    Button(role: .destructive) {
+                                        onConfirmRemoveTenant(tenant.name)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(backend.isRunningOperation)
+                                    .help("Remove tenant '\(tenant.name)' and its profiles")
+                                }
+                            }
+                            if tenant.caBundleMode == "custom", let path = tenant.caBundle {
+                                Text("CA PEM: \(ConfigManager.abbreviateHomePath(path))")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                if let err = vm.tenantError {
+                    Text(err).font(.caption).foregroundColor(.red)
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        SetupWizardWindowController.shared.showAddTenantWizard()
+                    } label: {
+                        Label("Add SSO Tenant…", systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                    .disabled(backend.isRunningOperation)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func caLabel(for tenant: TenantStatus) -> String {
+        switch tenant.caBundleMode {
+        case "custom": return "TLS: Custom PEM"
+        case "none": return "TLS: Public Roots"
+        default: return "TLS: Inherit Global"
+        }
+    }
+
     private var advancedTab: some View {
         let resolvedCLI = config.resolveCLI()
 
@@ -306,7 +434,7 @@ public class PreferencesWindowController: NSWindowController {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 550, height: 545),
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 545),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -318,6 +446,8 @@ public class PreferencesWindowController: NSWindowController {
         let hosting = NSHostingController(rootView: PreferencesView(
             vm: viewModel,
             onChooseCLI: { [weak self] in self?.chooseCLIClicked() },
+            onChooseCABundle: { [weak self] tenant in self?.chooseCABundleClicked(tenant: tenant) },
+            onConfirmRemoveTenant: { [weak self] tenant in self?.confirmRemoveTenant(tenant) },
             onResetCredentials: { [weak self] in self?.resetClicked() }
         ))
         window.contentViewController = hosting
@@ -355,6 +485,42 @@ public class PreferencesWindowController: NSWindowController {
                 alert.informativeText = "Choose an executable `keyfob` binary."
                 alert.alertStyle = .warning
                 alert.beginSheetModal(for: window, completionHandler: nil)
+            }
+        }
+    }
+
+    private func chooseCABundleClicked(tenant: String?) {
+        guard let window = self.window else { return }
+        let panel = NSOpenPanel()
+        panel.title = tenant == nil ? "Choose Global CA Bundle PEM" : "Choose CA Bundle PEM for '\(tenant!)'"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            KeyfobBackend.shared.setCABundle(tenant: tenant, mode: "custom", path: url.path) { ok, err in
+                if !ok {
+                    DispatchQueue.main.async { self?.viewModel.tenantError = err }
+                }
+            }
+        }
+    }
+
+    private func confirmRemoveTenant(_ tenantName: String) {
+        guard let window = self.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Remove SSO tenant '\(tenantName)'?"
+        alert.informativeText = "This removes tenant '\(tenantName)' and all profiles belonging to it from accounts.yaml, ~/.aws/config, and ~/.aws/credentials."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            KeyfobBackend.shared.removeTenant(name: tenantName) { ok, err in
+                if !ok {
+                    DispatchQueue.main.async { self?.viewModel.tenantError = err }
+                }
             }
         }
     }

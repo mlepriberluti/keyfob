@@ -242,6 +242,74 @@ enum KeyfobAppTests {
             expectEqual(cleaned?.pruned_sso_sessions, ["old"])
         }
 
+        // Multi-tenant status JSON decoding & nextExpiration
+        do {
+            let multiJSON = """
+            {
+              "sso": {
+                "start_url": "https://work.awsapps.com/start",
+                "region": "eu-west-1",
+                "valid": true,
+                "expires_at": "2026-12-30T18:00:00Z",
+                "session_name": "keyfob-work",
+                "refreshable": true
+              },
+              "tenants": [
+                {
+                  "name": "work",
+                  "start_url": "https://work.awsapps.com/start",
+                  "region": "eu-west-1",
+                  "session_name": "keyfob-work",
+                  "valid": true,
+                  "expires_at": "2026-12-30T18:00:00Z",
+                  "refreshable": true,
+                  "ca_bundle": null,
+                  "ca_bundle_mode": "inherit"
+                },
+                {
+                  "name": "personal",
+                  "start_url": "https://personal.awsapps.com/start",
+                  "region": "us-east-1",
+                  "session_name": "keyfob-personal",
+                  "valid": false,
+                  "expires_at": null,
+                  "refreshable": false,
+                  "ca_bundle": null,
+                  "ca_bundle_mode": "none"
+                }
+              ],
+              "global_ca_bundle": "/etc/ssl/corp.pem",
+              "default_profile": "work-dev",
+              "profiles": [
+                {
+                  "name": "work-dev",
+                  "tenant": "work",
+                  "account_id": "111111111111",
+                  "role_name": "PowerUserAccess",
+                  "enabled": true,
+                  "credentials_expiration": "2026-12-30T20:00:00Z"
+                },
+                {
+                  "name": "personal-lab",
+                  "tenant": "personal",
+                  "account_id": "222222222222",
+                  "role_name": "AdministratorAccess",
+                  "enabled": true,
+                  "credentials_expiration": null
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+            let parsed = AWSParser.shared.parsePythonStatusJSON(multiJSON, now: baseNow, warningThresholdSeconds: 1800)
+            expectEqual(parsed?.isMultiTenant, true)
+            expectEqual(parsed?.tenants.count, 2)
+            expectEqual(parsed?.globalCABundle, "/etc/ssl/corp.pem")
+            expectEqual(parsed?.tenantsNeedingLogin.map(\.name), ["personal"])
+            expectEqual(parsed?.hasAnyValidOrRefreshableTenant, true)
+            expectEqual(parsed?.profiles.first(where: { $0.name == "personal-lab" })?.tenant, "personal")
+            expectEqual(parsed?.nextExpiration(now: baseNow)?.label, "SSO (work)")
+        }
+
         // Log trimming & redaction
         do {
             let longLog = (1...20).map { "line-\($0)-payload" }.joined(separator: "\n") + "\n"
