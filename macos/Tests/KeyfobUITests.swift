@@ -246,8 +246,8 @@ enum KeyfobUITests {
                 onDiscoverAccounts: {},
                 onConfirmRemove: { _ in }
             )
-            let size = measureView(view, proposedWidth: 920)
-            expect(size.width >= 880, "ManageProfilesView respects minWidth 880 (got \(size.width))")
+            let size = measureView(view, proposedWidth: 980)
+            expect(size.width >= 940, "ManageProfilesView respects minWidth 940 (got \(size.width))")
             expect(size.height >= 460, "ManageProfilesView respects minHeight 460 (got \(size.height))")
         }
 
@@ -314,8 +314,68 @@ enum KeyfobUITests {
                 vm.selectedTab = tab
                 let size = measureView(PreferencesView(vm: vm, onChooseCLI: {}, onResetCredentials: {}))
                 expectEqual(Int(round(size.width)), 550, "Settings \(tab.rawValue) width is 550pt")
-                expectEqual(Int(round(size.height)), 505, "Settings \(tab.rawValue) height is 505pt")
+                expectEqual(Int(round(size.height)), 545, "Settings \(tab.rawValue) height is 545pt")
             }
+        }
+
+        // 11. CleanupProfilesView selection safety & scale layout (100 unmanaged + duplicates + default)
+        do {
+            var entries: [AWSFileProfileEntry] = [
+                AWSFileProfileEntry(
+                    name: "default", managed: false, in_config: true, in_credentials: true,
+                    config_occurrences: 1, credentials_occurrences: 1,
+                    account_id: nil, role_name: nil, sso_session: nil,
+                    has_static_keys: true, duplicate_of: nil, duplicate_section: false,
+                    is_default: true, managed_default_source: nil
+                ),
+                AWSFileProfileEntry(
+                    name: "managed-prod", managed: true, in_config: true, in_credentials: true,
+                    config_occurrences: 1, credentials_occurrences: 1,
+                    account_id: "111111111111", role_name: "ReadOnlyAccess", sso_session: "keyfob",
+                    has_static_keys: true, duplicate_of: nil, duplicate_section: false,
+                    is_default: false, managed_default_source: nil
+                ),
+            ]
+            for idx in 0..<100 {
+                entries.append(
+                    AWSFileProfileEntry(
+                        name: String(format: "legacy-%03d", idx),
+                        managed: false, in_config: true, in_credentials: idx % 2 == 0,
+                        config_occurrences: idx == 0 ? 2 : 1, credentials_occurrences: 1,
+                        account_id: idx < 10 ? "111111111111" : String(format: "%012d", 200_000_000_000 + idx),
+                        role_name: "ReadOnlyAccess", sso_session: "old-session",
+                        has_static_keys: idx % 2 == 0,
+                        duplicate_of: idx < 10 ? "managed-prod" : nil,
+                        duplicate_section: idx == 0,
+                        is_default: false, managed_default_source: nil
+                    )
+                )
+            }
+            let vm = CleanupProfilesViewModel()
+            vm.report = AWSFilesAuditReport(
+                config_path: "~/.aws/config",
+                credentials_path: "~/.aws/credentials",
+                profiles: entries,
+                orphaned_sso_sessions: ["old-session"]
+            )
+            expectEqual(vm.duplicateCount, 10, "10 unmanaged logical duplicates counted")
+            expectEqual(vm.unmanagedCount, 100, "100 unmanaged non-default profiles counted")
+
+            vm.selectDuplicates()
+            expectEqual(vm.selectedNames.count, 10, "selectDuplicates selects only logical duplicates")
+            expect(!vm.selectedNames.contains("default"), "selectDuplicates never auto-selects default")
+
+            vm.selectUnmanaged()
+            expectEqual(vm.selectedNames.count, 100, "selectUnmanaged selects all 100 unmanaged")
+            expect(!vm.selectedNames.contains("default"), "selectUnmanaged never auto-selects default")
+            expect(!vm.selectedNames.contains("managed-prod"), "selectUnmanaged never selects managed profiles")
+
+            let size = measureView(
+                CleanupProfilesView(vm: vm, onConfirmCleanup: { _, _, _ in }, onDismiss: {}),
+                proposedWidth: 840
+            )
+            expect(size.width >= 800, "CleanupProfilesView respects minWidth 800 (got \(size.width))")
+            expect(size.height >= 460, "CleanupProfilesView respects minHeight 460 (got \(size.height))")
         }
 
         if failures > 0 {

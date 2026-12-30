@@ -21,6 +21,7 @@ public enum ActiveOperation: Equatable {
     case runningDoctor
     case discoveringAccounts
     case savingConfig
+    case cleaningUpAWSFiles
 
     public var menuBarLabel: String {
         switch self {
@@ -35,6 +36,7 @@ public enum ActiveOperation: Equatable {
         case .runningDoctor: return "Diagnosing..."
         case .discoveringAccounts: return "Discovering..."
         case .savingConfig: return "Saving..."
+        case .cleaningUpAWSFiles: return "Cleaning up..."
         }
     }
 
@@ -53,6 +55,7 @@ public enum ActiveOperation: Equatable {
         case .runningDoctor: return "Running environment diagnostics..."
         case .discoveringAccounts: return "Fetching AWS SSO accounts and roles..."
         case .savingConfig: return "Saving accounts.yaml..."
+        case .cleaningUpAWSFiles: return "Cleaning up AWS CLI configuration files..."
         }
     }
 
@@ -69,6 +72,7 @@ public enum ActiveOperation: Equatable {
         case .runningDoctor: return "Cancel Diagnostics"
         case .discoveringAccounts: return "Cancel Discovery"
         case .savingConfig: return "Cancel Save"
+        case .cleaningUpAWSFiles: return "Cancel Cleanup"
         }
     }
 }
@@ -117,6 +121,55 @@ public struct DiscoveryReport: Decodable, Equatable {
     public let cached: Bool?
     public let cached_at: String?
     public let accounts: [DiscoveryAccount]
+}
+
+public struct AWSFileProfileEntry: Decodable, Identifiable, Equatable {
+    public var id: String { name }
+    public let name: String
+    public let managed: Bool
+    public let in_config: Bool
+    public let in_credentials: Bool
+    public let config_occurrences: Int
+    public let credentials_occurrences: Int
+    public let account_id: String?
+    public let role_name: String?
+    public let sso_session: String?
+    public let has_static_keys: Bool
+    public let duplicate_of: String?
+    public let duplicate_section: Bool
+    public let is_default: Bool
+    public let managed_default_source: String?
+
+    public var filesSummary: String {
+        if in_config && in_credentials { return "config + credentials" }
+        if in_config { return "config" }
+        if in_credentials { return "credentials" }
+        return "none"
+    }
+
+    public var isDuplicate: Bool {
+        duplicate_of != nil || duplicate_section
+    }
+}
+
+public struct AWSFilesAuditReport: Decodable, Equatable {
+    public let config_path: String
+    public let credentials_path: String
+    public let profiles: [AWSFileProfileEntry]
+    public let orphaned_sso_sessions: [String]
+}
+
+public struct AWSFilesCleanupResult: Decodable, Equatable {
+    public let removed_from_config: [String]
+    public let removed_from_credentials: [String]
+    public let deduplicated_config: [String]
+    public let deduplicated_credentials: [String]
+    public let pruned_sso_sessions: [String]
+    public let removed_from_accounts: [String]?
+    public let config_backup: String?
+    public let credentials_backup: String?
+    public let changed: Bool
+    public let dry_run: Bool
 }
 
 public struct StatusData: Equatable {

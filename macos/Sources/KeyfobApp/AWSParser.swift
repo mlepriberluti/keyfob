@@ -148,6 +148,14 @@ public class AWSParser {
         try? JSONDecoder().decode(DiscoveryReport.self, from: data)
     }
 
+    public func parseAWSFilesAuditJSON(_ data: Data) -> AWSFilesAuditReport? {
+        try? JSONDecoder().decode(AWSFilesAuditReport.self, from: data)
+    }
+
+    public func parseAWSFilesCleanupJSON(_ data: Data) -> AWSFilesCleanupResult? {
+        try? JSONDecoder().decode(AWSFilesCleanupResult.self, from: data)
+    }
+
     public func parseISO8601Date(_ str: String) -> Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

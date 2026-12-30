@@ -94,7 +94,8 @@ keyfob status
 | `keyfob login` | Force an interactive browser SSO login |
 | `keyfob enable A B` / `keyfob disable A B` | Enable or disable profiles in `accounts.yaml` |
 | `keyfob add-profile --name N --account-id ID --role R` | Add a profile (or batch-append with `--profiles-json FILE`) to `accounts.yaml` |
-| `keyfob remove-profile A [B ...]` | Remove profile(s) from `accounts.yaml` |
+| `keyfob remove-profile A [B ...]` | Remove profile(s) from `accounts.yaml`, `~/.aws/config`, and `~/.aws/credentials` |
+| `keyfob cleanup --list \| --duplicates \| --unmanaged \| --remove A [...]` | Inspect and safely remove unmanaged/duplicate profiles, repeated sections, and orphaned `[sso-session]` blocks across `~/.aws/config` and `~/.aws/credentials` (auto-backs up to `~/.keyfob/backups/`; supports `--dry-run`) |
 | `keyfob get-credentials --profile A` | Emit JSON for AWS `credential_process` |
 | `keyfob reset [--yes]` | Clear local credentials, backups, discovery cache, and SSO token caches |
 | `keyfob doctor [--json]` | Check Python, config, permissions, SSO refresh token, and TLS posture |

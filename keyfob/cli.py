@@ -189,6 +189,62 @@ def build_parser() -> argparse.ArgumentParser:
     get_creds_p.add_argument("--profile", required=True, help="Profile to fetch credentials for")
     _add_tls_args(get_creds_p, is_subparser=True)
 
+    cleanup_p = subparsers.add_parser(
+        "cleanup",
+        help="Inspect and remove unmanaged, duplicate, or stale profiles across ~/.aws/config and ~/.aws/credentials",
+    )
+    cleanup_p.add_argument(
+        "--list",
+        action="store_true",
+        help="List all profiles across ~/.aws/config and ~/.aws/credentials with managed/duplicate status",
+    )
+    cleanup_p.add_argument(
+        "--remove",
+        nargs="+",
+        help="Specific profile name(s) to remove from ~/.aws/config, ~/.aws/credentials, and accounts.yaml if present",
+    )
+    cleanup_p.add_argument(
+        "--duplicates",
+        action="store_true",
+        help="Remove unmanaged profiles duplicating an account+role and deduplicate repeated INI sections",
+    )
+    cleanup_p.add_argument(
+        "--unmanaged",
+        action="store_true",
+        help="Remove all unmanaged profiles not in accounts.yaml (preserves [default] unless explicitly named)",
+    )
+    cleanup_p.add_argument(
+        "--prune-sso-sessions",
+        action="store_true",
+        help="Remove unreferenced [sso-session] sections from ~/.aws/config",
+    )
+    cleanup_p.add_argument(
+        "--no-prune-sso-sessions",
+        action="store_true",
+        help="Keep unreferenced [sso-session] sections during cleanup",
+    )
+    cleanup_p.add_argument(
+        "--no-deduplicate",
+        action="store_true",
+        help="Do not deduplicate repeated INI sections during cleanup",
+    )
+    cleanup_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview what would be removed without modifying any files",
+    )
+    cleanup_p.add_argument(
+        "-y", "--yes",
+        action="store_true",
+        help="Apply changes without interactive confirmation",
+    )
+    cleanup_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Output inspection or cleanup summary as JSON",
+    )
+    _add_tls_args(cleanup_p, is_subparser=True)
+
     return parser
 
 
@@ -516,6 +572,12 @@ def _cmd_remove_profile(ctx: Context) -> ExitCode:
         if ctx.aws_mgr.sync_default_credentials(creds, None):
             ctx.aws_mgr.write_credentials(creds)
     ctx.config.save()
+    ctx.aws_mgr.cleanup_aws_files(
+        remove_profiles=wanted,
+        deduplicate=False,
+        prune_orphaned_sso_sessions=False,
+        managed_session_name=ctx.config.sso_session_name,
+    )
     log.info("Removed %d profile(s).", before - len(remaining))
     return ExitCode.SUCCESS
 
@@ -663,6 +725,217 @@ def _cmd_renew(ctx: Context) -> ExitCode:
     return ExitCode.SUCCESS
 
 
+def _run_cleanup(args, config_path: Path) -> ExitCode:
+    """Inspect or clean up unmanaged/duplicate profiles across AWS CLI files."""
+    aws_mgr = AWSFilesManager()
+    config: AccountsConfig | None = None
+    managed_profiles: list[dict] = []
+    session_name = DEFAULT_SSO_SESSION_NAME
+
+    if config_path.exists():
+        try:
+            config = AccountsConfig(config_path)
+            managed_profiles = config.get_profiles(only_enabled=False)
+            session_name = config.sso_session_name
+        except KeyfobError:
+            config = None
+
+    has_action = bool(
+        getattr(args, "remove", None)
+        or getattr(args, "duplicates", False)
+        or getattr(args, "unmanaged", False)
+        or getattr(args, "prune_sso_sessions", False)
+    )
+    if getattr(args, "list", False) or not has_action:
+        report = aws_mgr.inspect_aws_profiles(
+            managed_profiles=managed_profiles,
+            managed_session_name=session_name,
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2))
+            return ExitCode.SUCCESS
+
+        profs = report["profiles"]
+        if not profs and not report["orphaned_sso_sessions"]:
+            log.info("No profiles found in %s or %s.", report["config_path"], report["credentials_path"])
+            return ExitCode.SUCCESS
+
+        log.info("AWS CLI profiles (%d total):", len(profs))
+        for p in profs:
+            tags: list[str] = ["managed" if p["managed"] else "unmanaged"]
+            if p["duplicate_of"]:
+                tags.append(f"duplicate of {p['duplicate_of']}")
+            if p["duplicate_section"]:
+                tags.append("duplicate section")
+            where = "+".join(
+                part
+                for part, flag in (("config", p["in_config"]), ("credentials", p["in_credentials"]))
+                if flag
+            )
+            detail = (
+                f"{p['account_id']}/{p['role_name']}"
+                if p.get("account_id") and p.get("role_name")
+                else ("static keys" if p["has_static_keys"] else "config only")
+            )
+            log.info("  %-36s [%s] (%s; %s)", p["name"], ", ".join(tags), where, detail)
+
+        if report["orphaned_sso_sessions"]:
+            log.info(
+                "Orphaned [sso-session] block(s): %s",
+                ", ".join(report["orphaned_sso_sessions"]),
+            )
+        return ExitCode.SUCCESS
+
+    report = aws_mgr.inspect_aws_profiles(
+        managed_profiles=managed_profiles,
+        managed_session_name=session_name,
+    )
+
+    targets: set[str] = set()
+    if getattr(args, "remove", None):
+        for val in args.remove:
+            for item in val.split(","):
+                cleaned = item.strip()
+                if cleaned:
+                    targets.add(cleaned)
+
+    if getattr(args, "duplicates", False):
+        for p in report["profiles"]:
+            if not p["managed"] and not p["is_default"] and p["duplicate_of"]:
+                targets.add(p["name"])
+
+    if getattr(args, "unmanaged", False):
+        for p in report["profiles"]:
+            if not p["managed"] and not p["is_default"]:
+                targets.add(p["name"])
+
+    deduplicate = not getattr(args, "no_deduplicate", False)
+    prune_sessions = (
+        not getattr(args, "no_prune_sso_sessions", False)
+        and (bool(targets) or getattr(args, "prune_sso_sessions", False) or getattr(args, "duplicates", False))
+    )
+    dry_run = getattr(args, "dry_run", False)
+
+    if not dry_run and not getattr(args, "yes", False):
+        if getattr(args, "non_interactive", False):
+            raise KeyfobError(
+                "Pass --yes with --non-interactive (or --dry-run to preview).",
+                ExitCode.USAGE_ERROR,
+            )
+        preview = aws_mgr.cleanup_aws_files(
+            remove_profiles=targets,
+            deduplicate=deduplicate,
+            prune_orphaned_sso_sessions=prune_sessions,
+            managed_session_name=session_name,
+            dry_run=True,
+        )
+        if not preview["changed"]:
+            log.info("Nothing to clean up.")
+            return ExitCode.SUCCESS
+        log.warning(
+            "This will modify %s / %s (backups will be saved to %s).",
+            aws_mgr.config_path,
+            aws_mgr.credentials_path,
+            paths.backup_dir(),
+        )
+        if preview["removed_from_config"]:
+            log.warning("  Remove from config: %s", ", ".join(preview["removed_from_config"]))
+        if preview["removed_from_credentials"]:
+            log.warning(
+                "  Remove from credentials: %s", ", ".join(preview["removed_from_credentials"])
+            )
+        if preview["pruned_sso_sessions"]:
+            log.warning("  Prune sso-sessions: %s", ", ".join(preview["pruned_sso_sessions"]))
+        try:
+            answer = input("Proceed? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            log.info("Cleanup cancelled.")
+            return ExitCode.INTERRUPTED
+
+    def _apply() -> dict:
+        summary = aws_mgr.cleanup_aws_files(
+            remove_profiles=targets,
+            deduplicate=deduplicate,
+            prune_orphaned_sso_sessions=prune_sessions,
+            managed_session_name=session_name,
+            dry_run=dry_run,
+        )
+        # Keep accounts.yaml in sync if the user explicitly removed a managed profile.
+        removed_from_accounts: list[str] = []
+        if not dry_run and config is not None and targets:
+            existing = config.raw_data.get("profiles", [])
+            kept = [p for p in existing if p.get("profile") not in targets]
+            removed_from_accounts = [
+                p.get("profile") for p in existing if p.get("profile") in targets
+            ]
+            if removed_from_accounts:
+                config.raw_data["profiles"] = kept
+                if config.default_profile in targets:
+                    config.raw_data.pop("default_profile", None)
+                config.save()
+                summary["changed"] = True
+        summary["removed_from_accounts"] = sorted(removed_from_accounts)
+        return summary
+
+    if dry_run:
+        summary = _apply()
+    else:
+        with file_lock(aws_mgr.lock_path):
+            summary = _apply()
+
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+        return ExitCode.SUCCESS
+
+    prefix = "[dry-run] " if dry_run else ""
+    if not summary["changed"]:
+        log.info("%sNothing to clean up.", prefix)
+        return ExitCode.SUCCESS
+
+    if summary["removed_from_config"]:
+        log.info(
+            "%sRemoved %d profile(s) from config: %s",
+            prefix,
+            len(summary["removed_from_config"]),
+            ", ".join(summary["removed_from_config"]),
+        )
+    if summary["removed_from_credentials"]:
+        log.info(
+            "%sRemoved %d profile(s) from credentials: %s",
+            prefix,
+            len(summary["removed_from_credentials"]),
+            ", ".join(summary["removed_from_credentials"]),
+        )
+    if summary["deduplicated_config"] or summary["deduplicated_credentials"]:
+        log.info(
+            "%sDeduplicated repeated section(s): config=%s credentials=%s",
+            prefix,
+            ", ".join(summary["deduplicated_config"]) or "none",
+            ", ".join(summary["deduplicated_credentials"]) or "none",
+        )
+    if summary["pruned_sso_sessions"]:
+        log.info(
+            "%sPruned orphaned [sso-session] block(s): %s",
+            prefix,
+            ", ".join(summary["pruned_sso_sessions"]),
+        )
+    if summary["removed_from_accounts"]:
+        log.info(
+            "%sRemoved from accounts.yaml: %s",
+            prefix,
+            ", ".join(summary["removed_from_accounts"]),
+        )
+    if not dry_run and (summary["config_backup"] or summary["credentials_backup"]):
+        log.info("Backups saved in %s.", paths.backup_dir())
+    return ExitCode.SUCCESS
+
+
+def _cmd_cleanup(ctx: Context) -> ExitCode:
+    return _run_cleanup(ctx.args, Path(ctx.args.config).expanduser().resolve())
+
+
 HANDLERS: dict[str, Callable[[Context], ExitCode]] = {
     "status": _cmd_status,
     "renew": _cmd_renew,
@@ -677,6 +950,7 @@ HANDLERS: dict[str, Callable[[Context], ExitCode]] = {
     "doctor": _cmd_doctor,
     "discover": _cmd_discover,
     "init": _cmd_init,
+    "cleanup": _cmd_cleanup,
 }
 
 _MUTATING_COMMANDS = frozenset(
@@ -741,6 +1015,9 @@ def main():
             aws_mgr = AWSFilesManager()
             with file_lock(aws_mgr.lock_path):
                 sys.exit(_run_init_preconfig(args, config_path))
+
+        if args.command == "cleanup":
+            sys.exit(_run_cleanup(args, config_path))
 
         config = AccountsConfig(config_path)
         sso = SSOSession(

@@ -190,6 +190,58 @@ enum KeyfobAppTests {
             expectEqual(report?.accounts.first?.roles.first?.suggested_profile, "dev-sandbox")
         }
 
+        // AWS Files Cleanup JSON decoding
+        do {
+            let auditJSON = """
+            {
+              "config_path": "~/.aws/config",
+              "credentials_path": "~/.aws/credentials",
+              "profiles": [
+                {
+                  "name": "legacy-dev",
+                  "managed": false,
+                  "in_config": true,
+                  "in_credentials": true,
+                  "config_occurrences": 1,
+                  "credentials_occurrences": 1,
+                  "account_id": "111111111111",
+                  "role_name": "PowerUserAccess",
+                  "sso_session": "old",
+                  "has_static_keys": true,
+                  "duplicate_of": "dev",
+                  "duplicate_section": false,
+                  "is_default": false,
+                  "managed_default_source": null
+                }
+              ],
+              "orphaned_sso_sessions": ["old"]
+            }
+            """.data(using: .utf8)!
+            let audit = AWSParser.shared.parseAWSFilesAuditJSON(auditJSON)
+            expectEqual(audit?.profiles.count, 1)
+            expectEqual(audit?.profiles.first?.duplicate_of, "dev")
+            expectEqual(audit?.profiles.first?.filesSummary, "config + credentials")
+            expectEqual(audit?.orphaned_sso_sessions, ["old"])
+
+            let cleanupJSON = """
+            {
+              "removed_from_config": ["legacy-dev"],
+              "removed_from_credentials": ["legacy-dev"],
+              "deduplicated_config": [],
+              "deduplicated_credentials": [],
+              "pruned_sso_sessions": ["old"],
+              "removed_from_accounts": [],
+              "config_backup": "/tmp/config.bak",
+              "credentials_backup": "/tmp/creds.bak",
+              "changed": true,
+              "dry_run": false
+            }
+            """.data(using: .utf8)!
+            let cleaned = AWSParser.shared.parseAWSFilesCleanupJSON(cleanupJSON)
+            expectEqual(cleaned?.changed, true)
+            expectEqual(cleaned?.pruned_sso_sessions, ["old"])
+        }
+
         // Log trimming & redaction
         do {
             let longLog = (1...20).map { "line-\($0)-payload" }.joined(separator: "\n") + "\n"

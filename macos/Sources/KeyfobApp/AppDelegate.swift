@@ -189,6 +189,10 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
         profiles.target = self
         menu.addItem(profiles)
 
+        let cleanup = NSMenuItem(title: "Clean Up AWS CLI Files…", action: #selector(onCleanupAWSFiles), keyEquivalent: "")
+        cleanup.target = self
+        menu.addItem(cleanup)
+
         let doctor = NSMenuItem(title: "Run Doctor…", action: #selector(onDoctor), keyEquivalent: "")
         doctor.target = self
         menu.addItem(doctor)
@@ -226,6 +230,7 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func onCancel() { KeyfobBackend.shared.cancelCurrentOperation() }
     @objc private func onSetupWizard() { SetupWizardWindowController.shared.showWizard() }
     @objc private func onManageProfiles() { ManageProfilesWindowController.shared.showManageWindow() }
+    @objc private func onCleanupAWSFiles() { CleanupProfilesWindowController.shared.showCleanupWindow() }
     @objc private func onDoctor() { DoctorWindowController.shared.showDoctorWindow() }
     @objc private func onViewLogs() { LogWindowController.shared.showLogWindow() }
     @objc private func onPreferences() { PreferencesWindowController.shared.showPreferences() }

@@ -35,17 +35,20 @@ struct ManageProfilesView: View {
 
     let onAddProfile: () -> Void
     let onDiscoverAccounts: () -> Void
+    let onCleanupAWSFiles: () -> Void
     let onConfirmRemove: (String) -> Void
 
     init(
         vm: ManageProfilesViewModel,
         onAddProfile: @escaping () -> Void,
         onDiscoverAccounts: @escaping () -> Void,
+        onCleanupAWSFiles: @escaping () -> Void = {},
         onConfirmRemove: @escaping (String) -> Void
     ) {
         self.vm = vm
         self.onAddProfile = onAddProfile
         self.onDiscoverAccounts = onDiscoverAccounts
+        self.onCleanupAWSFiles = onCleanupAWSFiles
         self.onConfirmRemove = onConfirmRemove
     }
 
@@ -125,7 +128,7 @@ struct ManageProfilesView: View {
             Divider()
             footerBar
         }
-        .frame(minWidth: 880, minHeight: 460)
+        .frame(minWidth: 940, minHeight: 460)
     }
 
     private var toolbar: some View {
@@ -188,6 +191,16 @@ struct ManageProfilesView: View {
             }
             .controlSize(.small)
             .disabled(isRunning || filteredProfiles.isEmpty)
+
+            Button {
+                onCleanupAWSFiles()
+            } label: {
+                Label("Clean Up…", systemImage: "wrench.and.screwdriver")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isRunning)
+            .help("Inspect and remove unmanaged or duplicate profiles in ~/.aws/config & ~/.aws/credentials")
 
             Button {
                 onDiscoverAccounts()
@@ -552,7 +565,7 @@ public class ManageProfilesWindowController: NSWindowController {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 500),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -565,6 +578,7 @@ public class ManageProfilesWindowController: NSWindowController {
             vm: viewModel,
             onAddProfile: { AddProfileWindowController.shared.showAddWindow() },
             onDiscoverAccounts: { SetupWizardWindowController.shared.showWizard() },
+            onCleanupAWSFiles: { CleanupProfilesWindowController.shared.showCleanupWindow() },
             onConfirmRemove: { [weak self] name in self?.confirmRemove(name) }
         ))
         window.contentViewController = hosting

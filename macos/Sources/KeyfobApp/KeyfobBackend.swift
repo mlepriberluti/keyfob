@@ -823,6 +823,79 @@ public class KeyfobBackend: ObservableObject {
         }
     }
 
+    /// Inspect every profile across `~/.aws/config` and `~/.aws/credentials`.
+    public func inspectAWSProfiles(
+        completion: @escaping (AWSFilesAuditReport?, String?) -> Void
+    ) {
+        let cleanupListArgs = ["--non-interactive", "cleanup", "--list", "--json"]
+        ProcessRunner.shared.runKeyfob(
+            args: cleanupListArgs,
+            operationLabel: "cleanup --list"
+        ) { code, output, errorOutput in
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true,
+               let data = output.data(using: .utf8),
+               let report = AWSParser.shared.parseAWSFilesAuditJSON(data) {
+                completion(report, nil)
+            } else {
+                let reason = exit?.describedForLog ?? "exit code \(code)"
+                let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                completion(nil, detail.isEmpty ? reason : detail)
+            }
+        }
+    }
+
+    /// Remove selected profiles from `~/.aws/config` & `~/.aws/credentials` (with automatic backups).
+    public func cleanupAWSProfiles(
+        removeNames: [String],
+        deduplicate: Bool = true,
+        pruneSSOSessions: Bool = true,
+        completion: @escaping (AWSFilesCleanupResult?, String?) -> Void
+    ) {
+        guard !isRunningOperation else {
+            completion(nil, "Another operation is currently in progress.")
+            return
+        }
+        activeOperation = .cleaningUpAWSFiles
+
+        var cleanupApplyArgs = ["--non-interactive", "cleanup", "--yes", "--json"]
+        if !removeNames.isEmpty {
+            cleanupApplyArgs.append("--remove")
+            cleanupApplyArgs.append(contentsOf: removeNames)
+        } else if pruneSSOSessions {
+            cleanupApplyArgs.append("--prune-sso-sessions")
+        } else {
+            cleanupApplyArgs.append("--duplicates")
+        }
+        if !pruneSSOSessions {
+            cleanupApplyArgs.append("--no-prune-sso-sessions")
+        }
+        if !deduplicate {
+            cleanupApplyArgs.append("--no-deduplicate")
+        }
+
+        ProcessRunner.shared.runKeyfob(
+            args: cleanupApplyArgs,
+            operationLabel: "cleanup",
+            cancellable: true
+        ) { [weak self] code, output, errorOutput in
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true,
+               let data = output.data(using: .utf8),
+               let result = AWSParser.shared.parseAWSFilesCleanupJSON(data) {
+                self.clearLockContention()
+                self.refreshStatus { _ in completion(result, nil) }
+            } else {
+                let reason = exit?.describedForLog ?? "exit code \(code)"
+                let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                self.refreshStatus { _ in completion(nil, detail.isEmpty ? reason : detail) }
+            }
+        }
+    }
+
     public func runDoctor(completion: ((DoctorReport?, String?) -> Void)? = nil) {
         guard !isRunningOperation else {
             completion?(nil, "Another operation is currently in progress.")

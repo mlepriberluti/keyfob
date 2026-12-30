@@ -30,6 +30,97 @@ SSO_REGISTRATION_SCOPES = "sso:account:access"
 _BLOCK_PLACEHOLDER = "\x00keyfob_managed_block\x00"
 
 _SECTION_HEADER = re.compile(r"^\s*\[(?P<name>[^\]]+)\]\s*$")
+_MANAGED_MARKER = re.compile(r"^\s*#\s*(?:>>>|<<<)\s+.+?\s+(?:>>>|<<<)\s*$")
+_EMPTY_MANAGED_WRAPPER = re.compile(
+    r"(?:^|\n)# >>> (?P<tag>[^\n]+?) managed >>>\n(?:[ \t]*(?:#[^\n]*)?\n)*?# <<< (?P=tag) managed <<<\n?"
+)
+
+
+def _split_ini_blocks(text: str, *, is_config: bool) -> list[dict]:
+    """Parse an INI file into lossless ``raw`` and ``section`` blocks.
+
+    Keeps comments, blank lines, and ``# >>> ... >>>`` / ``# <<< ... <<<``
+    managed-block markers intact so targeted section removal never corrupts
+    unrelated sections or comment blocks.
+    """
+    blocks: list[dict] = []
+    current_raw: list[str] = []
+    current_sec: dict | None = None
+
+    def flush_raw():
+        nonlocal current_raw
+        if current_raw:
+            blocks.append({"type": "raw", "lines": current_raw})
+            current_raw = []
+
+    def flush_sec():
+        nonlocal current_sec
+        if current_sec is not None:
+            blocks.append(current_sec)
+            current_sec = None
+
+    for line in text.splitlines(keepends=True):
+        header = _SECTION_HEADER.match(line)
+        if header:
+            flush_raw()
+            flush_sec()
+            raw_name = header.group("name").strip()
+            if is_config:
+                if raw_name == "default":
+                    kind, target = "profile", "default"
+                elif raw_name.startswith("profile "):
+                    kind, target = "profile", raw_name[len("profile ") :].strip()
+                elif raw_name.startswith("sso-session "):
+                    kind, target = "sso-session", raw_name[len("sso-session ") :].strip()
+                else:
+                    kind, target = "other", raw_name
+            else:
+                kind, target = "profile", raw_name
+            current_sec = {
+                "type": "section",
+                "raw_name": raw_name,
+                "kind": kind,
+                "name": target,
+                "lines": [line],
+                "kv": {},
+            }
+            continue
+
+        if _MANAGED_MARKER.match(line):
+            if current_sec is not None:
+                # Detach trailing blank lines before a marker so removing the
+                # preceding section never eats the marker's spacing.
+                trailing_blanks: list[str] = []
+                while len(current_sec["lines"]) > 1 and current_sec["lines"][-1].strip() == "":
+                    trailing_blanks.insert(0, current_sec["lines"].pop())
+                flush_sec()
+                current_raw.extend(trailing_blanks)
+            current_raw.append(line)
+            continue
+
+        if current_sec is not None:
+            current_sec["lines"].append(line)
+            stripped = line.strip()
+            if stripped and not stripped.startswith(("#", ";")) and "=" in stripped:
+                k, _, v = stripped.partition("=")
+                current_sec["kv"][k.strip()] = v.strip()
+        else:
+            current_raw.append(line)
+
+    flush_raw()
+    flush_sec()
+    return blocks
+
+
+def _render_ini_blocks(blocks: list[dict], *, strip_empty_wrappers: bool = False) -> str:
+    text = "".join("".join(b["lines"]) for b in blocks)
+    if strip_empty_wrappers:
+        text = _EMPTY_MANAGED_WRAPPER.sub("\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = text.lstrip("\n")
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text
 
 
 def _extract_profile_sections(
@@ -235,6 +326,28 @@ class AWSFilesManager:
         """Truncate the credentials file atomically at 0600."""
         atomic_write(self.credentials_path, lambda f: f.write(""), 0o600, secure_dir=True)
 
+    def backup_config(self, keep: int = 3):
+        """Snapshot ~/.aws/config into ~/.keyfob/backups at 0700/0600."""
+        if not self.config_path.exists():
+            return None
+
+        backup_dir = paths.backup_dir()
+        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(backup_dir, 0o700)
+        except OSError:
+            pass
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        destination = backup_dir / f"config.{stamp}.bak"
+        content = self.config_path.read_text(encoding="utf-8")
+        atomic_write(destination, lambda f: f.write(content), 0o600)
+
+        existing = sorted(backup_dir.glob("config.*.bak"), reverse=True)
+        for stale in existing[keep:]:
+            stale.unlink(missing_ok=True)
+        return destination
+
     def backup_credentials(self, keep: int = 3):
         """Snapshot the credentials file into ~/.keyfob/backups at 0700/0600."""
         if not self.credentials_path.exists():
@@ -258,15 +371,286 @@ class AWSFilesManager:
         return destination
 
     def purge_backups(self):
-        """Remove every credential backup. Called by ``reset``."""
+        """Remove every credential and config backup. Called by ``reset``."""
         backup_dir = paths.backup_dir()
         if not backup_dir.exists():
             return 0
         removed = 0
-        for stale in backup_dir.glob("credentials.*.bak"):
-            stale.unlink(missing_ok=True)
-            removed += 1
+        for pattern in ("credentials.*.bak", "config.*.bak"):
+            for stale in backup_dir.glob(pattern):
+                stale.unlink(missing_ok=True)
+                removed += 1
         return removed
+
+    def inspect_aws_profiles(
+        self,
+        managed_profiles: list[dict] | None = None,
+        managed_session_name: str = "keyfob",
+    ) -> dict:
+        """Inventory every profile across ~/.aws/config and ~/.aws/credentials.
+
+        Flags unmanaged profiles, exact duplicate INI sections, logical
+        duplicates (unmanaged profiles sharing the same SSO account_id +
+        role_name as a managed profile or another profile), and orphaned
+        ``[sso-session ...]`` blocks.
+        """
+        managed_by_name: dict[str, dict] = {}
+        managed_by_target: dict[tuple[str, str], str] = {}
+        for p in managed_profiles or []:
+            pname = str(p.get("profile", "")).strip()
+            if not pname:
+                continue
+            managed_by_name[pname] = p
+            acct = str(p.get("account_id", "")).strip()
+            role = str(p.get("role_name", "")).strip()
+            if acct and role:
+                managed_by_target.setdefault((acct, role), pname)
+
+        config_text = (
+            self.config_path.read_text(encoding="utf-8") if self.config_path.exists() else ""
+        )
+        creds_text = (
+            self.credentials_path.read_text(encoding="utf-8")
+            if self.credentials_path.exists()
+            else ""
+        )
+
+        config_blocks = _split_ini_blocks(config_text, is_config=True)
+        creds_blocks = _split_ini_blocks(creds_text, is_config=False)
+
+        profiles: dict[str, dict] = {}
+        defined_sessions: list[str] = []
+        referenced_sessions: set[str] = set()
+
+        def ensure_entry(name: str) -> dict:
+            if name not in profiles:
+                managed = name in managed_by_name
+                mp = managed_by_name.get(name, {})
+                profiles[name] = {
+                    "name": name,
+                    "managed": managed,
+                    "in_config": False,
+                    "in_credentials": False,
+                    "config_occurrences": 0,
+                    "credentials_occurrences": 0,
+                    "account_id": str(mp["account_id"]) if mp.get("account_id") else None,
+                    "role_name": str(mp["role_name"]) if mp.get("role_name") else None,
+                    "sso_session": None,
+                    "has_static_keys": False,
+                    "duplicate_of": None,
+                    "duplicate_section": False,
+                    "is_default": name == "default",
+                    "managed_default_source": None,
+                }
+            return profiles[name]
+
+        for b in config_blocks:
+            if b["type"] != "section":
+                continue
+            if b["kind"] == "sso-session":
+                if b["name"] not in defined_sessions:
+                    defined_sessions.append(b["name"])
+                continue
+            if b["kind"] != "profile":
+                continue
+            entry = ensure_entry(b["name"])
+            entry["in_config"] = True
+            entry["config_occurrences"] += 1
+            kv = b["kv"]
+            if kv.get("sso_account_id"):
+                entry["account_id"] = kv["sso_account_id"]
+            if kv.get("sso_role_name"):
+                entry["role_name"] = kv["sso_role_name"]
+            if kv.get("sso_session"):
+                entry["sso_session"] = kv["sso_session"]
+                referenced_sessions.add(kv["sso_session"])
+
+        for b in creds_blocks:
+            if b["type"] != "section" or b["kind"] != "profile":
+                continue
+            entry = ensure_entry(b["name"])
+            entry["in_credentials"] = True
+            entry["credentials_occurrences"] += 1
+            kv = b["kv"]
+            if kv.get("aws_access_key_id"):
+                entry["has_static_keys"] = True
+            if b["name"] == "default" and kv.get("x_keyfob_default_source"):
+                entry["managed_default_source"] = kv["x_keyfob_default_source"]
+                entry["managed"] = True
+
+        # Detect exact duplicate INI sections and logical (account_id, role_name) duplicates.
+        unmanaged_by_target: dict[tuple[str, str], str] = {}
+        for name in sorted(profiles):
+            entry = profiles[name]
+            if entry["config_occurrences"] > 1 or entry["credentials_occurrences"] > 1:
+                entry["duplicate_section"] = True
+            if entry["managed"] or entry["is_default"]:
+                continue
+            entry_acct = entry.get("account_id")
+            entry_role = entry.get("role_name")
+            if isinstance(entry_acct, str) and isinstance(entry_role, str) and entry_acct and entry_role:
+                target_key = (entry_acct, entry_role)
+                if target_key in managed_by_target:
+                    entry["duplicate_of"] = managed_by_target[target_key]
+                elif target_key in unmanaged_by_target:
+                    entry["duplicate_of"] = unmanaged_by_target[target_key]
+                else:
+                    unmanaged_by_target[target_key] = name
+
+        orphaned_sessions = [
+            s
+            for s in defined_sessions
+            if s != managed_session_name and s not in referenced_sessions
+        ]
+
+        ordered = sorted(
+            profiles.values(),
+            key=lambda e: (e["managed"], e["is_default"], e["name"].lower()),
+        )
+        return {
+            "config_path": str(self.config_path),
+            "credentials_path": str(self.credentials_path),
+            "profiles": ordered,
+            "orphaned_sso_sessions": orphaned_sessions,
+        }
+
+    def cleanup_aws_files(
+        self,
+        remove_profiles: set[str] | None = None,
+        *,
+        deduplicate: bool = True,
+        prune_orphaned_sso_sessions: bool = True,
+        managed_session_name: str = "keyfob",
+        dry_run: bool = False,
+    ) -> dict:
+        """Safely remove targeted profiles, deduplicate repeated sections, and prune dead sso-sessions.
+
+        Creates timestamped 0600 backups of both ``~/.aws/config`` and
+        ``~/.aws/credentials`` before writing any changes.
+        """
+        targets = {n.strip() for n in (remove_profiles or set()) if n and n.strip()}
+
+        removed_config: set[str] = set()
+        removed_creds: set[str] = set()
+        deduped_config: set[str] = set()
+        deduped_creds: set[str] = set()
+        pruned_sessions: list[str] = []
+
+        # --- Process ~/.aws/config ---
+        config_changed = False
+        new_config_text = ""
+        if self.config_path.exists():
+            orig_config = self.config_path.read_text(encoding="utf-8")
+            blocks = _split_ini_blocks(orig_config, is_config=True)
+
+            # Determine last occurrence index for deduplication (keeps newest/managed section).
+            last_profile_idx: dict[str, int] = {}
+            last_session_idx: dict[str, int] = {}
+            for idx, b in enumerate(blocks):
+                if b["type"] != "section":
+                    continue
+                if b["kind"] == "profile":
+                    last_profile_idx[b["name"]] = idx
+                elif b["kind"] == "sso-session":
+                    last_session_idx[b["name"]] = idx
+
+            kept_blocks: list[dict] = []
+            for idx, b in enumerate(blocks):
+                if b["type"] == "section" and b["kind"] == "profile":
+                    if b["name"] in targets:
+                        removed_config.add(b["name"])
+                        continue
+                    if deduplicate and idx != last_profile_idx.get(b["name"]):
+                        deduped_config.add(b["name"])
+                        continue
+                elif b["type"] == "section" and b["kind"] == "sso-session":
+                    if deduplicate and idx != last_session_idx.get(b["name"]):
+                        continue
+                kept_blocks.append(b)
+
+            if prune_orphaned_sso_sessions:
+                remaining_refs = {
+                    b["kv"]["sso_session"]
+                    for b in kept_blocks
+                    if b["type"] == "section"
+                    and b["kind"] == "profile"
+                    and b["kv"].get("sso_session")
+                }
+                final_blocks: list[dict] = []
+                for b in kept_blocks:
+                    if (
+                        b["type"] == "section"
+                        and b["kind"] == "sso-session"
+                        and b["name"] != managed_session_name
+                        and b["name"] not in remaining_refs
+                    ):
+                        pruned_sessions.append(b["name"])
+                        continue
+                    final_blocks.append(b)
+                kept_blocks = final_blocks
+
+            new_config_text = _render_ini_blocks(kept_blocks, strip_empty_wrappers=True)
+            config_changed = new_config_text != orig_config
+
+        # --- Process ~/.aws/credentials ---
+        creds_changed = False
+        new_creds_text = ""
+        if self.credentials_path.exists():
+            orig_creds = self.credentials_path.read_text(encoding="utf-8")
+            blocks = _split_ini_blocks(orig_creds, is_config=False)
+
+            last_cred_idx: dict[str, int] = {}
+            for idx, b in enumerate(blocks):
+                if b["type"] == "section" and b["kind"] == "profile":
+                    last_cred_idx[b["name"]] = idx
+
+            kept_cred_blocks: list[dict] = []
+            for idx, b in enumerate(blocks):
+                if b["type"] == "section" and b["kind"] == "profile":
+                    if b["name"] in targets:
+                        removed_creds.add(b["name"])
+                        continue
+                    if deduplicate and idx != last_cred_idx.get(b["name"]):
+                        deduped_creds.add(b["name"])
+                        continue
+                kept_cred_blocks.append(b)
+
+            new_creds_text = _render_ini_blocks(kept_cred_blocks, strip_empty_wrappers=False)
+            creds_changed = new_creds_text != orig_creds
+
+        config_backup = None
+        creds_backup = None
+        if not dry_run:
+            if config_changed:
+                backup = self.backup_config()
+                config_backup = str(backup) if backup else None
+                atomic_write(
+                    self.config_path,
+                    lambda f: f.write(new_config_text),
+                    0o600,
+                    secure_dir=True,
+                )
+            if creds_changed:
+                backup = self.backup_credentials()
+                creds_backup = str(backup) if backup else None
+                atomic_write(
+                    self.credentials_path,
+                    lambda f: f.write(new_creds_text),
+                    0o600,
+                    secure_dir=True,
+                )
+
+        return {
+            "removed_from_config": sorted(removed_config),
+            "removed_from_credentials": sorted(removed_creds),
+            "deduplicated_config": sorted(deduped_config),
+            "deduplicated_credentials": sorted(deduped_creds),
+            "pruned_sso_sessions": sorted(set(pruned_sessions)),
+            "config_backup": config_backup,
+            "credentials_backup": creds_backup,
+            "changed": config_changed or creds_changed,
+            "dry_run": dry_run,
+        }
 
     def sync_default_credentials(
         self, creds: configparser.RawConfigParser, source_profile: str | None

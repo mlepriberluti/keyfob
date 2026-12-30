@@ -70,7 +70,7 @@ struct PreferencesView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 550, height: 505)
+        .frame(width: 550, height: 545)
     }
 
     private var generalTab: some View {
@@ -261,6 +261,21 @@ struct PreferencesView: View {
             Section("Credentials") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
+                        Text("Clean Up AWS CLI Files")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text("Remove unmanaged or duplicate profiles across ~/.aws/config and ~/.aws/credentials.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("Clean Up…") {
+                        CleanupProfilesWindowController.shared.showCleanupWindow()
+                    }
+                    .disabled(backend.isRunningOperation)
+                }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("Reset All Credentials")
                             .font(.system(size: 12.5, weight: .medium))
                         Text("Clears local ~/.aws credentials and cached SSO tokens.")
@@ -291,7 +306,7 @@ public class PreferencesWindowController: NSWindowController {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 550, height: 505),
+            contentRect: NSRect(x: 0, y: 0, width: 550, height: 545),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

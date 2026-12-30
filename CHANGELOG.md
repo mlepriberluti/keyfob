@@ -2,6 +2,13 @@
 
 All notable changes to `keyfob` will be documented here.
 
+## [Unreleased]
+
+### Added
+- `keyfob cleanup` (`--list`, `--duplicates`, `--unmanaged`, `--remove`, `--prune-sso-sessions`, `--dry-run`, `--json`) to inspect and safely clean unmanaged profiles, duplicate account+role profiles, repeated INI sections, empty legacy managed blocks, and orphaned `[sso-session]` sections across `~/.aws/config` and `~/.aws/credentials`, with automatic `0600` backups in `~/.keyfob/backups/`.
+- **Clean Up AWS CLI Files** window in `Keyfob.app` (accessible from Manage Profiles, Settings → Advanced, and the menu-bar right-click menu).
+- `keyfob remove-profile` now also cleans the removed profile's sections from `~/.aws/config` and `~/.aws/credentials`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
