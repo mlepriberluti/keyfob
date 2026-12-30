@@ -17,6 +17,7 @@ public enum ActiveOperation: Equatable {
     case updatingProfiles
     case addingProfile(String)
     case removingProfile(String)
+    case settingDefault(String?)
     case runningDoctor
     case discoveringAccounts
     case savingConfig
@@ -30,6 +31,7 @@ public enum ActiveOperation: Equatable {
         case .updatingProfiles: return "Updating..."
         case .addingProfile: return "Adding..."
         case .removingProfile: return "Removing..."
+        case .settingDefault: return "Switching..."
         case .runningDoctor: return "Diagnosing..."
         case .discoveringAccounts: return "Discovering..."
         case .savingConfig: return "Saving..."
@@ -45,8 +47,11 @@ public enum ActiveOperation: Equatable {
         case .updatingProfiles: return "Updating profile configuration..."
         case .addingProfile(let name): return "Adding profile '\(name)'..."
         case .removingProfile(let name): return "Removing profile '\(name)'..."
+        case .settingDefault(let name):
+            if let name = name { return "Setting AWS [default] to '\(name)'..." }
+            return "Clearing AWS [default] profile..."
         case .runningDoctor: return "Running environment diagnostics..."
-        case .discoveringAccounts: return "Signing in and discovering AWS accounts..."
+        case .discoveringAccounts: return "Fetching AWS SSO accounts and roles..."
         case .savingConfig: return "Saving accounts.yaml..."
         }
     }
@@ -60,6 +65,7 @@ public enum ActiveOperation: Equatable {
         case .updatingProfiles: return "Cancel Update"
         case .addingProfile: return "Cancel Add Profile"
         case .removingProfile: return "Cancel Remove"
+        case .settingDefault: return "Cancel Switch"
         case .runningDoctor: return "Cancel Diagnostics"
         case .discoveringAccounts: return "Cancel Discovery"
         case .savingConfig: return "Cancel Save"
@@ -108,6 +114,8 @@ public struct DiscoveryReport: Decodable, Equatable {
     public let sso_start_url: String
     public let sso_region: String
     public let sso_session_name: String
+    public let cached: Bool?
+    public let cached_at: String?
     public let accounts: [DiscoveryAccount]
 }
 
@@ -117,6 +125,7 @@ public struct StatusData: Equatable {
     public var ssoExpiresAt: Date?
     public var ssoStatus: HealthStatus
     public var ssoRemainingStr: String
+    public var defaultProfile: String?
     public var profiles: [ProfileInfo]
     public var overallStatus: HealthStatus
     public var lastCheckedAt: Date
@@ -138,6 +147,7 @@ public struct StatusData: Equatable {
         self.ssoExpiresAt = nil
         self.ssoStatus = .missing
         self.ssoRemainingStr = "Checking..."
+        self.defaultProfile = nil
         self.profiles = []
         self.overallStatus = .missing
         self.lastCheckedAt = Date()

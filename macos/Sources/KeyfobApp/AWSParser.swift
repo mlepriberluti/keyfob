@@ -17,6 +17,7 @@ public struct PythonStatus: Decodable {
         public let credentials_expiration: String?
     }
     public let sso: SSO
+    public let default_profile: String?
     public let profiles: [Profile]
 }
 
@@ -42,6 +43,7 @@ public class AWSParser {
             status.ssoRegion = decoded.sso.region
             status.ssoSessionName = decoded.sso.session_name
             status.ssoRefreshable = decoded.sso.refreshable ?? false
+            status.defaultProfile = decoded.default_profile
 
             if let expStr = decoded.sso.expires_at, let expDate = parseISO8601Date(expStr) {
                 status.ssoExpiresAt = expDate

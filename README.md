@@ -67,16 +67,17 @@ keyfob status
 
 | Command | Description |
 |---|---|
-| `keyfob discover --start-url URL --region REGION [--json]` | Sign in (if needed) and list accessible AWS accounts and roles |
+| `keyfob discover --start-url URL --region REGION [--refresh] [--json]` | Sign in (if needed) and list accessible AWS accounts and roles (cached locally for 24h; pass `--refresh` to re-fetch live) |
 | `keyfob init --start-url URL --region REGION [--profiles-json FILE] [--force]` | Create or overwrite `accounts.yaml` |
-| `keyfob status [--json]` | Show SSO session state and per-profile expiration |
-| `keyfob renew [--profile A B] [--dry-run]` | Refresh SSO token if needed and write temporary credentials to `~/.aws/credentials` |
+| `keyfob status [--json]` | Show SSO session state, active `[default]` profile, and per-profile expiration |
+| `keyfob renew [--profile A B] [--dry-run]` | Refresh SSO token if needed and write temporary credentials to `~/.aws/credentials` (mirroring `default_profile` to `[default]` if set) |
+| `keyfob set-default <profile>` / `keyfob set-default --clear` | Mirror a profile's credentials into AWS `[default]` (or stop managing `[default]`) |
 | `keyfob login` | Force an interactive browser SSO login |
 | `keyfob enable A B` / `keyfob disable A B` | Enable or disable profiles in `accounts.yaml` |
 | `keyfob add-profile --name N --account-id ID --role R` | Add a profile to `accounts.yaml` |
 | `keyfob remove-profile A [B ...]` | Remove profile(s) from `accounts.yaml` |
 | `keyfob get-credentials --profile A` | Emit JSON for AWS `credential_process` |
-| `keyfob reset [--yes]` | Clear local credentials, backups, and SSO token caches |
+| `keyfob reset [--yes]` | Clear local credentials, backups, discovery cache, and SSO token caches |
 | `keyfob doctor [--json]` | Check Python, config, permissions, SSO refresh token, and TLS posture |
 
 ### Corporate TLS proxies

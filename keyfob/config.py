@@ -54,6 +54,12 @@ def validate_config_dict(raw_data, path_label: str = "accounts.yaml") -> None:
     if ca_bundle is not None and not isinstance(ca_bundle, str):
         problems.append(f"'ca_bundle' must be a string path, found {type(ca_bundle).__name__}")
 
+    default_profile = raw_data.get("default_profile")
+    if default_profile is not None and not isinstance(default_profile, str):
+        problems.append(
+            f"'default_profile' must be a string, found {type(default_profile).__name__}"
+        )
+
     profiles = raw_data.get("profiles")
     if profiles is None:
         problems.append("'profiles' is required")
@@ -93,6 +99,15 @@ def validate_config_dict(raw_data, path_label: str = "accounts.yaml") -> None:
             if not role or not isinstance(role, str):
                 problems.append(f"{where}: 'role_name' is required and must be a string")
 
+        if (
+            isinstance(default_profile, str)
+            and default_profile.strip()
+            and default_profile.strip() not in seen
+        ):
+            problems.append(
+                f"'default_profile' references unknown profile {default_profile!r}"
+            )
+
     if problems:
         raise KeyfobError(
             f"{path_label} is invalid:\n  - " + "\n  - ".join(problems),
@@ -107,6 +122,7 @@ def write_new_config(
     profiles: list[dict],
     session_name: str | None = None,
     ca_bundle: str | None = None,
+    default_profile: str | None = None,
 ) -> None:
     """Validate and atomically write a fresh ``accounts.yaml``."""
     data: dict = {
@@ -117,6 +133,8 @@ def write_new_config(
         data["sso_session_name"] = session_name.strip()
     if ca_bundle and ca_bundle.strip():
         data["ca_bundle"] = ca_bundle.strip()
+    if default_profile and default_profile.strip():
+        data["default_profile"] = default_profile.strip()
 
     formatted_profiles: list[dict] = []
     for p in profiles:
@@ -197,6 +215,13 @@ class AccountsConfig:
     @property
     def ca_bundle(self) -> str | None:
         return self.expanded_data.get("ca_bundle")
+
+    @property
+    def default_profile(self) -> str | None:
+        value = self.expanded_data.get("default_profile")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return None
 
     def get_profiles(self, only_enabled: bool = False):
         profiles = self.expanded_data.get("profiles", [])

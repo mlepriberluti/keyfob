@@ -188,9 +188,25 @@ def test_write_new_config_creates_valid_quoted_yaml(tmp_path):
         ],
         session_name="keyfob",
         ca_bundle="/tmp/corp.pem",
+        default_profile="dev",
     )
     loaded = AccountsConfig(target)
     assert loaded.sso_start_url == "https://example.awsapps.com/start"
     assert loaded.ca_bundle == "/tmp/corp.pem"
+    assert loaded.default_profile == "dev"
     assert isinstance(loaded.get_profiles()[0]["account_id"], str)
     assert '"111111111111"' in target.read_text()
+
+
+def test_unknown_default_profile_is_rejected(tmp_path):
+    with pytest.raises(Exception) as excinfo:
+        AccountsConfig(write(tmp_path, """\
+            sso_start_url: https://example.awsapps.com/start
+            sso_region: eu-west-1
+            default_profile: nonexistent
+            profiles:
+              - profile: alpha
+                account_id: "111111111111"
+                role_name: Role
+        """))
+    assert "default_profile" in str(excinfo.value)

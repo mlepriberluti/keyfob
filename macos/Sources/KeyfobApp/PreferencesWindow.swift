@@ -70,7 +70,7 @@ private struct PreferencesView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 530, height: 440)
+        .frame(width: 550, height: 505)
     }
 
     private var generalTab: some View {
@@ -114,6 +114,23 @@ private struct PreferencesView: View {
                             Text(name).tag(name)
                         }
                     }
+
+                    Picker("AWS [default] profile", selection: Binding(
+                        get: { backend.currentStatus.defaultProfile ?? "" },
+                        set: { newVal in
+                            if newVal.isEmpty {
+                                backend.clearDefaultProfile()
+                            } else {
+                                backend.setDefaultProfile(newVal)
+                            }
+                        }
+                    )) {
+                        Text("None (do not manage [default])").tag("")
+                        ForEach(quickRenewChoices, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                    .disabled(backend.isRunningOperation)
                 }
             }
         }
@@ -273,7 +290,7 @@ public class PreferencesWindowController: NSWindowController {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 530, height: 440),
+            contentRect: NSRect(x: 0, y: 0, width: 550, height: 505),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

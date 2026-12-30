@@ -268,6 +268,38 @@ class AWSFilesManager:
             removed += 1
         return removed
 
+    def sync_default_credentials(
+        self, creds: configparser.RawConfigParser, source_profile: str | None
+    ) -> bool:
+        """Mirror ``source_profile`` keys into ``[default]`` (or clear a keyfob-managed ``[default]``)."""
+        if not source_profile:
+            if creds.has_section("default") and creds.has_option(
+                "default", "x_keyfob_default_source"
+            ):
+                creds.remove_section("default")
+                return True
+            return False
+
+        if not creds.has_section(source_profile) or not creds.has_option(
+            source_profile, "aws_access_key_id"
+        ):
+            return False
+
+        if not creds.has_section("default"):
+            creds.add_section("default")
+        for key in (
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "aws_session_token",
+            "x_credentials_expiration",
+        ):
+            if creds.has_option(source_profile, key):
+                creds.set("default", key, creds.get(source_profile, key))
+            elif creds.has_option("default", key):
+                creds.remove_option("default", key)
+        creds.set("default", "x_keyfob_default_source", source_profile)
+        return True
+
     def write_credentials(self, aws_credentials: configparser.RawConfigParser):
         try:
             self.backup_credentials()

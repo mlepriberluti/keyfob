@@ -125,6 +125,32 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(quickRenew)
         }
 
+        if !backend.currentStatus.profiles.isEmpty {
+            let defaultMenuItem = NSMenuItem(title: "AWS [default] Profile", action: nil, keyEquivalent: "")
+            let defaultSubmenu = NSMenu()
+            defaultSubmenu.autoenablesItems = false
+            let currentDefault = backend.currentStatus.defaultProfile
+
+            let noneItem = NSMenuItem(title: "None", action: #selector(onSelectDefaultProfile(_:)), keyEquivalent: "")
+            noneItem.target = self
+            noneItem.representedObject = ""
+            noneItem.state = (currentDefault == nil) ? .on : .off
+            noneItem.isEnabled = !isRunning
+            defaultSubmenu.addItem(noneItem)
+            defaultSubmenu.addItem(NSMenuItem.separator())
+
+            for profile in backend.currentStatus.profiles {
+                let item = NSMenuItem(title: profile.name, action: #selector(onSelectDefaultProfile(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = profile.name
+                item.state = (currentDefault == profile.name) ? .on : .off
+                item.isEnabled = !isRunning
+                defaultSubmenu.addItem(item)
+            }
+            defaultMenuItem.submenu = defaultSubmenu
+            menu.addItem(defaultMenuItem)
+        }
+
         let refresh = NSMenuItem(title: "Refresh Status", action: #selector(onRefresh), keyEquivalent: "")
         refresh.target = self
         refresh.isEnabled = !isRunning
@@ -171,6 +197,14 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onRenewAll() { KeyfobBackend.shared.renewAll() }
     @objc private func onQuickRenew() { KeyfobBackend.shared.quickRenew() }
+    @objc private func onSelectDefaultProfile(_ sender: NSMenuItem) {
+        let name = (sender.representedObject as? String) ?? ""
+        if name.isEmpty {
+            KeyfobBackend.shared.clearDefaultProfile()
+        } else {
+            KeyfobBackend.shared.setDefaultProfile(name)
+        }
+    }
     @objc private func onRefresh() { KeyfobBackend.shared.refreshStatus() }
     @objc private func onCancel() { KeyfobBackend.shared.cancelCurrentOperation() }
     @objc private func onSetupWizard() { SetupWizardWindowController.shared.showWizard() }

@@ -125,7 +125,7 @@ private struct ManageProfilesView: View {
             Divider()
             footerBar
         }
-        .frame(minWidth: 780, minHeight: 440)
+        .frame(minWidth: 880, minHeight: 460)
     }
 
     private var toolbar: some View {
@@ -150,7 +150,7 @@ private struct ManageProfilesView: View {
             .padding(.vertical, 5)
             .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
-            .frame(maxWidth: 230)
+            .frame(minWidth: 210, maxWidth: 280)
 
             Picker("Filter", selection: $vm.filter) {
                 ForEach(ProfileFilter.allCases) { f in
@@ -159,7 +159,7 @@ private struct ManageProfilesView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(maxWidth: 220)
+            .frame(width: 230)
 
             Picker("Sort", selection: $vm.sort) {
                 ForEach(ProfileSort.allCases) { s in
@@ -255,11 +255,11 @@ private struct ManageProfilesView: View {
     private var tableHeader: some View {
         HStack(spacing: 10) {
             Text("On").frame(width: 32, alignment: .center)
-            Text("Profile").frame(width: 165, alignment: .leading)
+            Text("Profile").frame(width: 225, alignment: .leading)
             Text("Account ID").frame(width: 112, alignment: .leading)
             Text("Role").frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
-            Text("Status / Expiration").frame(width: 140, alignment: .leading)
-            Text("Actions").frame(width: 122, alignment: .trailing)
+            Text("Status / Expiration").frame(width: 135, alignment: .leading)
+            Text("Actions").frame(width: 148, alignment: .trailing)
         }
         .font(.system(size: 11, weight: .semibold))
         .foregroundColor(.secondary)
@@ -270,6 +270,7 @@ private struct ManageProfilesView: View {
 
     private func profileRow(_ profile: ProfileInfo) -> some View {
         let isQuick = (profile.name == effectiveQuick)
+        let isDefault = (profile.name == backend.currentStatus.defaultProfile)
         let isCopied = (vm.copiedProfileName == profile.name)
         let isRenewingThis = (backend.activeOperation == .renewingProfile(profile.name))
 
@@ -291,6 +292,15 @@ private struct ManageProfilesView: View {
                     .foregroundColor(profile.enabled ? .primary : .secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .help(profile.name)
+                if isDefault {
+                    Text("DEFAULT")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(.yellow)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.yellow.opacity(0.18)))
+                }
                 if isQuick {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 10))
@@ -298,7 +308,7 @@ private struct ManageProfilesView: View {
                         .help("Quick Renew profile")
                 }
             }
-            .frame(width: 165, alignment: .leading)
+            .frame(width: 225, alignment: .leading)
 
             Text(profile.accountId)
                 .font(.system(size: 11.5, design: .monospaced))
@@ -322,9 +332,27 @@ private struct ManageProfilesView: View {
                     .foregroundColor(profile.enabled ? statusTextColor(profile.status) : .secondary)
                     .lineLimit(1)
             }
-            .frame(width: 140, alignment: .leading)
+            .frame(width: 135, alignment: .leading)
 
             HStack(spacing: 5) {
+                Button {
+                    if isDefault {
+                        backend.clearDefaultProfile()
+                    } else {
+                        backend.setDefaultProfile(profile.name)
+                    }
+                } label: {
+                    Image(systemName: isDefault ? "star.fill" : "star")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(isDefault ? .yellow : .secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .disabled(isRunning)
+                .help(isDefault
+                      ? "Unset '\(profile.name)' as AWS [default] profile"
+                      : "Set '\(profile.name)' as AWS [default] profile")
+
                 Button {
                     copyProfileExport(profile.name)
                 } label: {
@@ -374,11 +402,15 @@ private struct ManageProfilesView: View {
                 .disabled(isRunning)
                 .help("Remove '\(profile.name)' from accounts.yaml")
             }
-            .frame(width: 122, alignment: .trailing)
+            .frame(width: 148, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(profile.enabled ? Color.clear : Color.secondary.opacity(0.04))
+        .background(
+            isDefault
+                ? Color.yellow.opacity(0.06)
+                : (profile.enabled ? Color.clear : Color.secondary.opacity(0.04))
+        )
     }
 
     private var emptyState: some View {
@@ -413,10 +445,22 @@ private struct ManageProfilesView: View {
                 Text(op.statusDescription)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
-            } else if let quick = effectiveQuick {
-                Text("Quick Renew: \(quick)")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+            } else {
+                if let def = backend.currentStatus.defaultProfile {
+                    HStack(spacing: 4) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.yellow)
+                        Text("Default: \(def)")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                if let quick = effectiveQuick {
+                    Text("Quick Renew: \(quick)")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -508,7 +552,7 @@ public class ManageProfilesWindowController: NSWindowController {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 820, height: 480),
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 500),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false

@@ -14,6 +14,14 @@ private struct DiscoveredProfileItem: Identifiable, Equatable {
     let isExisting: Bool
 }
 
+private enum WizardFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case selected = "Selected"
+    case newOnly = "New"
+
+    var id: String { rawValue }
+}
+
 private final class SetupWizardViewModel: ObservableObject {
     enum Step {
         case connect
@@ -25,6 +33,8 @@ private final class SetupWizardViewModel: ObservableObject {
     @Published var region: String = "eu-west-1"
     @Published var caBundlePath: String = ""
     @Published var searchText: String = ""
+    @Published var filter: WizardFilter = .all
+    @Published var cacheInfoText: String = ""
     @Published var items: [DiscoveredProfileItem] = []
     @Published var renewAfterSave: Bool = true
     @Published var isBusy: Bool = false
@@ -206,8 +216,16 @@ private struct SetupWizardView: View {
     private var filteredIndices: [Int] {
         let q = vm.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return vm.items.indices.filter { idx in
-            if q.isEmpty { return true }
             let item = vm.items[idx]
+            switch vm.filter {
+            case .all:
+                break
+            case .selected:
+                if !item.selected { return false }
+            case .newOnly:
+                if item.isExisting { return false }
+            }
+            if q.isEmpty { return true }
             return item.accountName.lowercased().contains(q)
                 || item.accountId.lowercased().contains(q)
                 || item.roleName.lowercased().contains(q)
@@ -225,20 +243,47 @@ private struct SetupWizardView: View {
                     TextField("Filter accounts or roles…", text: $vm.searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
+                    if !vm.searchText.isEmpty {
+                        Button { vm.searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
-                .frame(maxWidth: 240)
+                .frame(maxWidth: 200)
+
+                Picker("Filter", selection: $vm.filter) {
+                    ForEach(WizardFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 175)
 
                 Spacer()
 
-                Text("\(vm.selectedItems.count) of \(vm.items.count) selected")
-                    .font(.system(size: 11.5))
+                Text("\(vm.selectedItems.count)/\(vm.items.count)")
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(.secondary)
 
-                Button("Select All") {
+                Button {
+                    runDiscovery(refresh: true)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(vm.isBusy || backend.isRunningOperation)
+                .help(vm.cacheInfoText.isEmpty ? "Refresh from AWS" : "\(vm.cacheInfoText) — click to refresh live from AWS")
+
+                Button("All") {
                     for idx in filteredIndices { vm.items[idx].selected = true }
                 }
                 .buttonStyle(.bordered)
@@ -406,7 +451,7 @@ private struct SetupWizardView: View {
 
             if vm.step == .connect {
                 Button("Sign In & Discover Accounts") {
-                    runDiscovery()
+                    runDiscovery(refresh: false)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -427,26 +472,33 @@ private struct SetupWizardView: View {
 
     // MARK: - Operations
 
-    private func runDiscovery() {
+    private func runDiscovery(refresh: Bool) {
         vm.errorMessage = nil
         vm.isBusy = true
-        vm.statusNote = "Waiting for AWS SSO browser sign-in and fetching accounts..."
+        vm.statusNote = refresh
+            ? "Refreshing accounts and roles live from AWS..."
+            : "Loading AWS SSO accounts and roles..."
 
         backend.discoverAccounts(
             startUrl: vm.trimmedStartUrl,
             region: vm.trimmedRegion,
-            caBundle: vm.caBundlePath
+            caBundle: vm.caBundlePath,
+            refresh: refresh
         ) { report, err in
             DispatchQueue.main.async {
                 vm.isBusy = false
                 vm.statusNote = ""
                 if let report = report {
-                    // Index existing configured profiles by (accountId, roleName) so
-                    // re-running Discovery preserves user-chosen names and enabled flags.
                     var existingByKey: [String: ProfileInfo] = [:]
                     for existing in backend.currentStatus.profiles {
                         existingByKey["\(existing.accountId)::\(existing.roleName)"] = existing
                     }
+
+                    let totalRoles = report.accounts.reduce(0) { $0 + $1.roles.count }
+                    // Avoid selecting 100+ accounts at once: when updating an existing
+                    // config, pre-select only already-configured enabled profiles; on
+                    // first run, pre-select all only when the list is small (<= 10).
+                    let defaultSelectNew = !vm.hasExistingConfig && totalRoles <= 10
 
                     var usedNames: Set<String> = Set(existingByKey.values.map { $0.name.lowercased() })
                     var built: [DiscoveredProfileItem] = []
@@ -483,12 +535,19 @@ private struct SetupWizardView: View {
                                         emailAddress: acct.email_address,
                                         roleName: role.role_name,
                                         profileName: candidate,
-                                        selected: true,
+                                        selected: defaultSelectNew,
                                         isExisting: false
                                     )
                                 )
                             }
                         }
+                    }
+                    if let cachedAt = report.cached_at, let dt = AWSParser.shared.parseISO8601Date(cachedAt) {
+                        let mins = max(0, Int(Date().timeIntervalSince(dt)) / 60)
+                        let ageStr = mins < 1 ? "just now" : (mins < 60 ? "\(mins)m ago" : "\(mins / 60)h ago")
+                        vm.cacheInfoText = report.cached == true ? "Cached \(ageStr)" : "Updated \(ageStr)"
+                    } else {
+                        vm.cacheInfoText = ""
                     }
                     vm.items = built
                     vm.step = .selectProfiles

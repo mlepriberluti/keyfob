@@ -47,6 +47,7 @@ def check_status(
             "session_name": sso.session_name,
             "refreshable": refreshable,
         },
+        "default_profile": config.default_profile,
         "profiles": profiles,
     }
 

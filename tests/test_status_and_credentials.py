@@ -43,7 +43,8 @@ def test_status_json_shape(parts, capsys):
     check_status(config, sso, aws_mgr, json_output=True)
 
     payload = json.loads(capsys.readouterr().out)
-    assert set(payload) == {"sso", "profiles"}
+    assert set(payload) == {"sso", "default_profile", "profiles"}
+    assert payload["default_profile"] is None
     assert set(payload["sso"]) == {
         "start_url",
         "region",

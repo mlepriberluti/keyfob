@@ -88,7 +88,7 @@ public struct PopoverView: View {
             footerBar
         }
         .padding(12)
-        .frame(width: 356)
+        .frame(width: 416)
     }
 
     // MARK: - First-Run Welcome Card
@@ -209,10 +209,25 @@ public struct PopoverView: View {
             }
 
             if status.isKnown {
-                HStack {
+                HStack(spacing: 6) {
                     Text("Checked \(formattedTime(status.lastCheckedAt))")
                         .font(.system(size: 10))
                         .foregroundColor(Color(nsColor: .tertiaryLabelColor))
+                    if let def = status.defaultProfile {
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(nsColor: .tertiaryLabelColor))
+                        HStack(spacing: 3) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 8.5))
+                                .foregroundColor(.yellow)
+                            Text("default: \(def)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
                     Spacer()
                     if let retryAt = backend.nextAutoRenewRetryAt, retryAt > Date() {
                         Text("Next retry \(formattedTime(retryAt))")
@@ -505,9 +520,9 @@ public struct PopoverView: View {
                     Button(vm.showDisabledProfiles ? "Enabled" : "All") {
                         vm.showDisabledProfiles.toggle()
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(.accentColor)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help(vm.showDisabledProfiles ? "Show enabled profiles only" : "Show disabled profiles too")
                 }
 
                 Button {
@@ -515,19 +530,18 @@ public struct PopoverView: View {
                     actions.onOpenAddProfile()
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                 }
-                .buttonStyle(.plain)
-                .foregroundColor(.secondary)
-                .help("Add New Profile")
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Add Profile (from cached SSO accounts or manual)")
 
                 Button("Manage…") {
                     actions.onClose()
                     actions.onOpenProfiles()
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.accentColor)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
 
             if status.profiles.isEmpty {
@@ -552,6 +566,13 @@ public struct PopoverView: View {
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 10)
+            } else if displayedProfiles.count <= 12 {
+                // Render without a scrollbar for typical profile lists (up to 12).
+                VStack(spacing: 3) {
+                    ForEach(displayedProfiles) { profile in
+                        profileRow(profile)
+                    }
+                }
             } else {
                 ScrollView {
                     LazyVStack(spacing: 3) {
@@ -560,13 +581,14 @@ public struct PopoverView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 210)
+                .frame(maxHeight: 460)
             }
         }
     }
 
     private func profileRow(_ profile: ProfileInfo) -> some View {
         let isQuick = (profile.name == effectiveQuickProfile)
+        let isDefault = (profile.name == status.defaultProfile)
         let isCopied = (vm.copiedProfileName == profile.name)
         let isRenewingThis = (backend.activeOperation == .renewingProfile(profile.name))
 
@@ -582,6 +604,15 @@ public struct PopoverView: View {
                         .foregroundColor(profile.enabled ? .primary : .secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if isDefault {
+                        Text("DEFAULT")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(.yellow)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.yellow.opacity(0.18)))
+                            .help("Active AWS [default] credentials profile")
+                    }
                     if isQuick {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 9))
@@ -602,6 +633,24 @@ public struct PopoverView: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(profileExpiryColor(profile))
                 .lineLimit(1)
+
+            Button {
+                if isDefault {
+                    backend.clearDefaultProfile()
+                } else {
+                    backend.setDefaultProfile(profile.name)
+                }
+            } label: {
+                Image(systemName: isDefault ? "star.fill" : "star")
+                    .font(.system(size: 11))
+                    .foregroundColor(isDefault ? .yellow : .secondary)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .disabled(isRunning)
+            .help(isDefault
+                  ? "Unset '\(profile.name)' as AWS [default] profile"
+                  : "Use '\(profile.name)' as AWS [default] profile")
 
             Button {
                 copyToPasteboard("export AWS_PROFILE=\(profile.name)")
@@ -642,7 +691,15 @@ public struct PopoverView: View {
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+                .fill(
+                    isDefault
+                        ? Color.yellow.opacity(0.08)
+                        : Color(nsColor: .controlBackgroundColor).opacity(0.45)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isDefault ? Color.yellow.opacity(0.32) : Color.clear, lineWidth: 0.75)
         )
     }
 

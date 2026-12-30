@@ -1,18 +1,24 @@
-"""AWS IAM Identity Center account and role auto-discovery.
+"""AWS IAM Identity Center account and role auto-discovery with local caching.
 
 Uses the cached (or freshly signed-in) SSO access token to list every AWS
 account and assumable role via ``sso:ListAccounts`` and ``sso:ListAccountRoles``
-so users do not have to copy 12-digit account IDs into ``accounts.yaml`` by hand.
+and caches the result locally (default 24h) so adding a single profile does not
+require re-querying dozens of AWS accounts every time.
 """
 
 import json
 import re
+from datetime import datetime, timezone
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from . import paths
 from .errors import ExitCode, KeyfobError
 from .logger import log
 from .sso import SSOSession
+
+#: Default lifetime of the local account/role discovery cache (24 hours).
+DEFAULT_DISCOVERY_CACHE_TTL_SECONDS = 86_400
 
 
 def slugify(text: str, fallback: str = "account") -> str:
@@ -69,6 +75,65 @@ def _list_account_roles(sso_client, access_token: str, account_id: str) -> list[
         if not next_token:
             break
     return sorted(set(roles))
+
+
+def read_discovery_cache(
+    start_url: str,
+    region: str,
+    ttl_seconds: int = DEFAULT_DISCOVERY_CACHE_TTL_SECONDS,
+) -> tuple[list[dict], str] | None:
+    """Return ``(accounts, cached_at_iso)`` if a fresh matching cache entry exists."""
+    if ttl_seconds <= 0:
+        return None
+    cache_path = paths.discovery_cache_file()
+    if not cache_path.exists():
+        return None
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("sso_start_url") != start_url or payload.get("sso_region") != region:
+        return None
+
+    cached_at_str = payload.get("cached_at")
+    accounts = payload.get("accounts")
+    if not isinstance(cached_at_str, str) or not isinstance(accounts, list):
+        return None
+
+    try:
+        cached_at = datetime.fromisoformat(cached_at_str.replace("Z", "+00:00"))
+        if cached_at.tzinfo is None:
+            cached_at = cached_at.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+    age = (datetime.now(timezone.utc) - cached_at).total_seconds()
+    if age < 0 or age > ttl_seconds:
+        return None
+    return accounts, cached_at_str
+
+
+def write_discovery_cache(start_url: str, region: str, accounts: list[dict]) -> str:
+    """Persist discovered accounts atomically at 0600 and return ``cached_at`` ISO string."""
+    from .awsfiles import atomic_write
+
+    cached_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    payload = {
+        "sso_start_url": start_url,
+        "sso_region": region,
+        "cached_at": cached_at,
+        "accounts": accounts,
+    }
+    atomic_write(
+        paths.discovery_cache_file(),
+        lambda f: json.dump(payload, f, indent=2),
+        mode=0o600,
+        secure_dir=True,
+    )
+    return cached_at
 
 
 def discover_accounts(sso: SSOSession, non_interactive: bool = False) -> list[dict]:
@@ -145,16 +210,47 @@ def discover_accounts(sso: SSOSession, non_interactive: bool = False) -> list[di
     return discovered
 
 
+def discover_accounts_cached(
+    sso: SSOSession,
+    non_interactive: bool = False,
+    refresh: bool = False,
+    cache_ttl_seconds: int = DEFAULT_DISCOVERY_CACHE_TTL_SECONDS,
+) -> tuple[list[dict], bool, str]:
+    """Return ``(accounts, from_cache, cached_at_iso)`` using local cache when fresh."""
+    if not refresh:
+        cached = read_discovery_cache(sso.start_url, sso.region, ttl_seconds=cache_ttl_seconds)
+        if cached is not None:
+            accounts, cached_at = cached
+            log.info(
+                "Using cached AWS SSO discovery (%d account(s), cached at %s).",
+                len(accounts),
+                cached_at,
+            )
+            return accounts, True, cached_at
+
+    accounts = discover_accounts(sso, non_interactive=non_interactive)
+    try:
+        cached_at = write_discovery_cache(sso.start_url, sso.region, accounts)
+    except OSError as e:
+        log.warning("Could not write discovery cache: %s", e)
+        cached_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return accounts, False, cached_at
+
+
 def emit_discovery_result(
     sso: SSOSession,
     accounts: list[dict],
     as_json: bool = False,
+    cached: bool = False,
+    cached_at: str | None = None,
 ) -> None:
     if as_json:
         payload = {
             "sso_start_url": sso.start_url,
             "sso_region": sso.region,
             "sso_session_name": sso.session_name or "keyfob",
+            "cached": cached,
+            "cached_at": cached_at,
             "accounts": accounts,
         }
         print(json.dumps(payload, indent=2))
@@ -164,7 +260,8 @@ def emit_discovery_result(
         log.info("No AWS accounts found for %s (%s).", sso.start_url, sso.region)
         return
 
-    log.info("Discovered %d account(s) for %s:", len(accounts), sso.start_url)
+    suffix = f" (cached at {cached_at})" if cached and cached_at else ""
+    log.info("Discovered %d account(s) for %s%s:", len(accounts), sso.start_url, suffix)
     for acct in accounts:
         roles_desc = ", ".join(
             f"{r['role_name']} -> {r['suggested_profile']}" for r in acct["roles"]

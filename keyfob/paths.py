@@ -65,3 +65,8 @@ def log_dir() -> Path:
 def backup_dir() -> Path:
     """Where credential backups are kept, away from ``~/.aws`` itself."""
     return state_dir() / "backups"
+
+
+def discovery_cache_file() -> Path:
+    """Cached SSO account/role discovery response (``~/.keyfob/discovery_cache.json``)."""
+    return state_dir() / "discovery_cache.json"

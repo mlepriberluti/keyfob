@@ -71,6 +71,7 @@ enum KeyfobAppTests {
                 "session_name": "keyfob",
                 "refreshable": true
               },
+              "default_profile": "dev",
               "profiles": [
                 {
                   "name": "dev",
@@ -92,6 +93,7 @@ enum KeyfobAppTests {
             let parsed = AWSParser.shared.parsePythonStatusJSON(json, now: baseNow, warningThresholdSeconds: 1800)
             expect(parsed != nil, "valid status JSON should decode")
             expectEqual(parsed?.overallStatus, .active)
+            expectEqual(parsed?.defaultProfile, "dev")
             expectEqual(parsed?.nextExpiration(now: baseNow)?.label, "SSO session")
         }
 
@@ -167,6 +169,8 @@ enum KeyfobAppTests {
               "sso_start_url": "https://example.awsapps.com/start",
               "sso_region": "eu-west-1",
               "sso_session_name": "keyfob",
+              "cached": true,
+              "cached_at": "2026-12-30T11:30:00Z",
               "accounts": [
                 {
                   "account_id": "111111111111",
@@ -181,6 +185,8 @@ enum KeyfobAppTests {
             """.data(using: .utf8)!
             let report = AWSParser.shared.parseDiscoveryJSON(discoveryJSON)
             expectEqual(report?.accounts.count, 1)
+            expectEqual(report?.cached, true)
+            expectEqual(report?.cached_at, "2026-12-30T11:30:00Z")
             expectEqual(report?.accounts.first?.roles.first?.suggested_profile, "dev-sandbox")
         }
 

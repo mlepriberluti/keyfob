@@ -212,3 +212,31 @@ def test_credentials_file_is_not_world_readable(mgr):
     mgr.write_credentials(creds)
 
     assert (mgr.credentials_path.stat().st_mode & 0o077) == 0
+
+
+def test_sync_default_credentials_mirrors_and_preserves_unmanaged(mgr):
+    creds = mgr.read_credentials()
+    creds.add_section("default")
+    creds.set("default", "aws_access_key_id", "AKIAUNMANAGED")
+
+    # Clearing when [default] is NOT managed by keyfob leaves it untouched.
+    assert mgr.sync_default_credentials(creds, None) is False
+    assert creds.get("default", "aws_access_key_id") == "AKIAUNMANAGED"
+
+    # Mirroring from a profile with no creds yet is a safe no-op.
+    assert mgr.sync_default_credentials(creds, "missing") is False
+
+    creds.add_section("dev")
+    creds.set("dev", "aws_access_key_id", "ASIADEV")
+    creds.set("dev", "aws_secret_access_key", "secret")
+    creds.set("dev", "aws_session_token", "token")
+    creds.set("dev", "x_credentials_expiration", "2026-12-30T20:00:00Z")
+
+    assert mgr.sync_default_credentials(creds, "dev") is True
+    assert creds.get("default", "aws_access_key_id") == "ASIADEV"
+    assert creds.get("default", "aws_session_token") == "token"
+    assert creds.get("default", "x_keyfob_default_source") == "dev"
+
+    # Clearing a keyfob-managed [default] removes the section cleanly.
+    assert mgr.sync_default_credentials(creds, None) is True
+    assert not creds.has_section("default")

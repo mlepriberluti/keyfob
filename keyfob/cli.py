@@ -16,7 +16,11 @@ from .awsfiles import AWSFilesManager, file_lock
 from .cabundle import configure_ca_bundle
 from .config import DEFAULT_SSO_SESSION_NAME, AccountsConfig, write_new_config
 from .credentials import CredentialsManager
-from .discover import discover_accounts, emit_discovery_result
+from .discover import (
+    DEFAULT_DISCOVERY_CACHE_TTL_SECONDS,
+    discover_accounts_cached,
+    emit_discovery_result,
+)
 from .errors import ExitCode, KeyfobError
 from .logger import log, setup_logging
 from .sso import SSOSession
@@ -114,6 +118,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"SSO session name (default: from config or '{DEFAULT_SSO_SESSION_NAME}')",
     )
     discover_p.add_argument("--json", action="store_true", help="Output discovered accounts as JSON")
+    discover_p.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Bypass the local discovery cache and query AWS IAM Identity Center live",
+    )
+    discover_p.add_argument(
+        "--cache-ttl",
+        type=int,
+        default=DEFAULT_DISCOVERY_CACHE_TTL_SECONDS,
+        help="Discovery cache lifetime in seconds (default: 86400 = 24h; 0 disables cache)",
+    )
     _add_tls_args(discover_p, is_subparser=True)
 
     init_p = subparsers.add_parser("init", help="Create or overwrite accounts.yaml")
@@ -152,6 +167,18 @@ def build_parser() -> argparse.ArgumentParser:
     remove_profile_p.add_argument("profile", nargs="+", help="Profile(s) to remove")
     _add_tls_args(remove_profile_p, is_subparser=True)
 
+    set_default_p = subparsers.add_parser(
+        "set-default",
+        help="Set (or clear) the profile copied into AWS [default] credentials",
+    )
+    set_default_p.add_argument("profile", nargs="?", help="Profile name to use as AWS [default]")
+    set_default_p.add_argument(
+        "--clear",
+        action="store_true",
+        help="Clear the default profile selection and remove keyfob-managed [default] credentials",
+    )
+    _add_tls_args(set_default_p, is_subparser=True)
+
     get_creds_p = subparsers.add_parser(
         "get-credentials", help="Emit JSON for AWS credential_process"
     )
@@ -183,8 +210,19 @@ def _run_discover_preconfig(args: argparse.Namespace, config_path: Path) -> Exit
         )
 
     sso = SSOSession(start_url.strip(), region.strip(), session_name or DEFAULT_SSO_SESSION_NAME)
-    accounts = discover_accounts(sso, non_interactive=getattr(args, "non_interactive", False))
-    emit_discovery_result(sso, accounts, as_json=getattr(args, "json", False))
+    accounts, from_cache, cached_at = discover_accounts_cached(
+        sso,
+        non_interactive=getattr(args, "non_interactive", False),
+        refresh=getattr(args, "refresh", False),
+        cache_ttl_seconds=getattr(args, "cache_ttl", DEFAULT_DISCOVERY_CACHE_TTL_SECONDS),
+    )
+    emit_discovery_result(
+        sso,
+        accounts,
+        as_json=getattr(args, "json", False),
+        cached=from_cache,
+        cached_at=cached_at,
+    )
     return ExitCode.SUCCESS
 
 
@@ -207,6 +245,17 @@ def _run_init_preconfig(args: argparse.Namespace, config_path: Path) -> ExitCode
             raise KeyfobError("--profiles-json must contain a JSON array.", ExitCode.USAGE_ERROR)
         profiles = parsed
 
+    existing_default: str | None = None
+    if config_path.exists():
+        try:
+            existing_cfg = AccountsConfig(config_path)
+            if existing_cfg.default_profile and any(
+                str(p.get("profile", "")).strip() == existing_cfg.default_profile for p in profiles
+            ):
+                existing_default = existing_cfg.default_profile
+        except KeyfobError:
+            pass
+
     write_new_config(
         path=config_path,
         sso_start_url=args.start_url,
@@ -214,6 +263,7 @@ def _run_init_preconfig(args: argparse.Namespace, config_path: Path) -> ExitCode
         profiles=profiles,
         session_name=args.session_name,
         ca_bundle=getattr(args, "ca_bundle_config", None),
+        default_profile=existing_default,
     )
     return ExitCode.SUCCESS
 
@@ -293,6 +343,10 @@ def _cmd_reset(ctx: Context) -> ExitCode:
     removed = ctx.aws_mgr.purge_backups()
     if removed:
         log.info("Removed %d credential backup(s).", removed)
+
+    cache_file = paths.discovery_cache_file()
+    if cache_file.exists():
+        cache_file.unlink(missing_ok=True)
 
     if failures:
         log.error("Reset completed with problems: %s", "; ".join(failures))
@@ -404,8 +458,49 @@ def _cmd_remove_profile(ctx: Context) -> ExitCode:
         )
 
     ctx.config.raw_data["profiles"] = remaining
+    if ctx.config.default_profile in wanted:
+        ctx.config.raw_data.pop("default_profile", None)
+        creds = ctx.aws_mgr.read_credentials()
+        if ctx.aws_mgr.sync_default_credentials(creds, None):
+            ctx.aws_mgr.write_credentials(creds)
     ctx.config.save()
     log.info("Removed %d profile(s).", before - len(remaining))
+    return ExitCode.SUCCESS
+
+
+def _cmd_set_default(ctx: Context) -> ExitCode:
+    if getattr(ctx.args, "clear", False):
+        ctx.config.raw_data.pop("default_profile", None)
+        ctx.config.save()
+        creds = ctx.aws_mgr.read_credentials()
+        if ctx.aws_mgr.sync_default_credentials(creds, None):
+            ctx.aws_mgr.write_credentials(creds)
+        log.info("Cleared AWS [default] profile selection.")
+        return ExitCode.SUCCESS
+
+    target = (ctx.args.profile or "").strip()
+    if not target:
+        raise KeyfobError(
+            "Specify a profile name or pass --clear to unset [default].",
+            ExitCode.USAGE_ERROR,
+        )
+
+    known = {p.get("profile") for p in ctx.config.get_profiles(only_enabled=False)}
+    if target not in known:
+        raise KeyfobError(f"Profile '{target}' not found in accounts.yaml.", ExitCode.USAGE_ERROR)
+
+    ctx.config.raw_data["default_profile"] = target
+    ctx.config.save()
+
+    creds = ctx.aws_mgr.read_credentials()
+    if ctx.aws_mgr.sync_default_credentials(creds, target):
+        ctx.aws_mgr.write_credentials(creds)
+        log.info("Set AWS [default] credentials to profile '%s'.", target)
+    else:
+        log.info(
+            "Saved default_profile '%s' (no active credentials yet — run `keyfob renew`).",
+            target,
+        )
     return ExitCode.SUCCESS
 
 
@@ -498,7 +593,14 @@ def _cmd_renew(ctx: Context) -> ExitCode:
         if creds.has_section(profile_name):
             creds.remove_option(profile_name, "x_credentials_expiration")
 
-    if results:
+    default_synced = False
+    default_profile = getattr(ctx.config, "default_profile", None)
+    if default_profile:
+        default_synced = ctx.aws_mgr.sync_default_credentials(creds, default_profile)
+        if default_synced:
+            log.info("Synced AWS [default] credentials from '%s'.", default_profile)
+
+    if results or default_synced:
         ctx.aws_mgr.write_credentials(creds)
 
     log.info("Renewed %d/%d profiles.", len(results), len(profiles))
@@ -518,6 +620,7 @@ HANDLERS: dict[str, Callable[[Context], ExitCode]] = {
     "disable": _cmd_enable_disable,
     "add-profile": _cmd_add_profile,
     "remove-profile": _cmd_remove_profile,
+    "set-default": _cmd_set_default,
     "get-credentials": _cmd_get_credentials,
     "doctor": _cmd_doctor,
     "discover": _cmd_discover,
@@ -525,7 +628,17 @@ HANDLERS: dict[str, Callable[[Context], ExitCode]] = {
 }
 
 _MUTATING_COMMANDS = frozenset(
-    {"renew", "reset", "enable", "disable", "add-profile", "remove-profile", "login", "init"}
+    {
+        "renew",
+        "reset",
+        "enable",
+        "disable",
+        "add-profile",
+        "remove-profile",
+        "set-default",
+        "login",
+        "init",
+    }
 )
 
 

@@ -23,6 +23,7 @@ public class KeyfobBackend: ObservableObject {
     @Published public private(set) var lastDoctorReport: DoctorReport? = nil
     @Published public private(set) var lastDoctorError: String? = nil
     @Published public private(set) var lastDoctorRunAt: Date? = nil
+    @Published public private(set) var lastDiscoveryReport: DiscoveryReport? = nil
 
     private var lockContentionGeneration: Int = 0
     private var pollTimer: Timer?
@@ -383,6 +384,7 @@ public class KeyfobBackend: ObservableObject {
             if exit?.isSuccess == true {
                 self.clearLockContention()
                 self.resetBackoff()
+                self.lastDiscoveryReport = nil
                 ProcessRunner.shared.appendLog("Local credentials cleared.")
             } else {
                 let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
@@ -529,11 +531,154 @@ public class KeyfobBackend: ObservableObject {
         }
     }
 
+    /// Set the profile copied into AWS `[default]` credentials.
+    public func setDefaultProfile(
+        _ profileName: String,
+        completion: ((Bool, String?) -> Void)? = nil
+    ) {
+        guard !isRunningOperation else {
+            completion?(false, "Another operation is in progress.")
+            return
+        }
+        activeOperation = .settingDefault(profileName)
+
+        ProcessRunner.shared.runKeyfob(
+            args: ["set-default", profileName],
+            operationLabel: "set-default",
+            cancellable: true
+        ) { [weak self] code, _, errorOutput in
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true {
+                self.clearLockContention()
+                self.refreshStatus { _ in completion?(true, nil) }
+            } else {
+                let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                completion?(false, detail.isEmpty ? (exit?.describedForLog ?? "code \(code)") : detail)
+            }
+        }
+    }
+
+    /// Clear the configured AWS `[default]` profile selection.
+    public func clearDefaultProfile(completion: ((Bool, String?) -> Void)? = nil) {
+        guard !isRunningOperation else {
+            completion?(false, "Another operation is in progress.")
+            return
+        }
+        activeOperation = .settingDefault(nil)
+
+        ProcessRunner.shared.runKeyfob(
+            args: ["set-default", "--clear"],
+            operationLabel: "set-default",
+            cancellable: true
+        ) { [weak self] code, _, errorOutput in
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true {
+                self.clearLockContention()
+                self.refreshStatus { _ in completion?(true, nil) }
+            } else {
+                let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                completion?(false, detail.isEmpty ? (exit?.describedForLog ?? "code \(code)") : detail)
+            }
+        }
+    }
+
+    /// Append one or more profiles without overwriting existing entries in accounts.yaml.
+    public func addProfiles(
+        _ items: [(name: String, accountId: String, roleName: String)],
+        renewAfter: Bool = true,
+        completion: @escaping (Bool, String?) -> Void
+    ) {
+        guard !items.isEmpty else {
+            completion(true, nil)
+            return
+        }
+        guard !isRunningOperation else {
+            completion(false, "Another operation is in progress. Try again in a moment.")
+            return
+        }
+
+        func addNext(index: Int, addedNames: [String]) {
+            if index >= items.count {
+                self.activeOperation = nil
+                if renewAfter, !addedNames.isEmpty {
+                    self.renewProfiles(addedNames)
+                } else {
+                    self.refreshStatus()
+                }
+                completion(true, nil)
+                return
+            }
+
+            let entry = items[index]
+            self.activeOperation = .addingProfile(entry.name)
+            let batchAddArgs = [
+                "add-profile",
+                "--name", entry.name,
+                "--account-id", entry.accountId,
+                "--role", entry.roleName,
+            ]
+            ProcessRunner.shared.runKeyfob(
+                args: batchAddArgs,
+                operationLabel: "add-profile",
+                cancellable: true
+            ) { [weak self] code, _, errorOutput in
+                guard let self = self else { return }
+                let exit = KeyfobExit.from(code)
+                if exit?.isSuccess == true {
+                    self.clearLockContention()
+                    addNext(index: index + 1, addedNames: addedNames + [entry.name])
+                } else {
+                    self.activeOperation = nil
+                    self.refreshStatus()
+                    let detail = errorOutput.split(separator: "\n").last.map(String.init) ?? ""
+                    completion(false, detail.isEmpty ? (exit?.describedForLog ?? "code \(code)") : detail)
+                }
+            }
+        }
+
+        addNext(index: 0, addedNames: [])
+    }
+
+    public func renewProfiles(_ names: [String]) {
+        guard !names.isEmpty, !isRunningOperation else { return }
+        if names.count == 1 {
+            renewProfile(names[0])
+            return
+        }
+        activeOperation = .renewingAll
+        let renewManyArgs = ["--non-interactive", "renew", "--profile"] + names
+        ProcessRunner.shared.runKeyfob(
+            args: renewManyArgs,
+            operationLabel: "renew profiles",
+            cancellable: true
+        ) { [weak self] code, _, _ in
+            guard let self = self else { return }
+            self.activeOperation = nil
+
+            let exit = KeyfobExit.from(code)
+            if exit?.isSuccess == true {
+                self.clearLockContention()
+                self.refreshStatus()
+            } else {
+                self.handleFailure(exit, code: code, context: "Renew Profiles", isAuto: false)
+                self.refreshStatus()
+            }
+        }
+    }
+
     /// Sign in (if needed) and list all accessible AWS SSO accounts & roles.
+    /// Uses the 24h local discovery cache unless `refresh` is true.
     public func discoverAccounts(
         startUrl: String,
         region: String,
         caBundle: String? = nil,
+        refresh: Bool = false,
         completion: @escaping (DiscoveryReport?, String?) -> Void
     ) {
         guard !isRunningOperation else {
@@ -543,6 +688,9 @@ public class KeyfobBackend: ObservableObject {
         activeOperation = .discoveringAccounts
 
         var discoverArgs = ["discover", "--start-url", startUrl, "--region", region, "--json"]
+        if refresh {
+            discoverArgs.append("--refresh")
+        }
         if let ca = caBundle?.trimmingCharacters(in: .whitespacesAndNewlines), !ca.isEmpty {
             discoverArgs.append(contentsOf: ["--ca-bundle", ca])
         }
@@ -560,6 +708,7 @@ public class KeyfobBackend: ObservableObject {
             if exit?.isSuccess == true,
                let data = output.data(using: .utf8),
                let report = AWSParser.shared.parseDiscoveryJSON(data) {
+                self.lastDiscoveryReport = report
                 completion(report, nil)
             } else {
                 let reason = exit?.describedForLog ?? "exit code \(code)"

@@ -43,7 +43,14 @@ class _StubCredentialsManager(CredentialsManager):
         return results, errors
 
 
-def _run_renew(tmp_path, outcomes, monkeypatch, sso=None, non_interactive=False):
+def _run_renew(
+    tmp_path,
+    outcomes,
+    monkeypatch,
+    sso=None,
+    non_interactive=False,
+    default_profile=None,
+):
     aws_mgr = AWSFilesManager(aws_dir=tmp_path / "aws")
     monkeypatch.setattr(aws_mgr, "update_config", lambda *a, **k: None)
 
@@ -54,6 +61,9 @@ def _run_renew(tmp_path, outcomes, monkeypatch, sso=None, non_interactive=False)
 
         def get_profiles(self, only_enabled=False):
             return PROFILES
+
+    cfg = _Config()
+    cfg.default_profile = default_profile
 
     class _SSO:
         def is_token_valid(self):
@@ -73,7 +83,7 @@ def _run_renew(tmp_path, outcomes, monkeypatch, sso=None, non_interactive=False)
 
     ctx = cli.Context(
         args=args,
-        config=_Config(),
+        config=cfg,
         sso=sso or _SSO(),
         aws_mgr=aws_mgr,
         cred_mgr=_StubCredentialsManager(outcomes),
@@ -174,3 +184,16 @@ def test_expiry_has_no_fractional_seconds(tmp_path, monkeypatch):
 @pytest.mark.parametrize("ms", [1_800_000_000_000, 1_800_000_000_123, 1_800_000_000_999])
 def test_expiry_format_stable_regardless_of_ms(ms):
     assert cli._expiry_iso(ms) == "2027-01-15T08:00:00Z"
+
+
+def test_renew_mirrors_default_profile_credentials(tmp_path, monkeypatch):
+    code, aws_mgr = _run_renew(
+        tmp_path,
+        {"alpha": CREDS, "beta": CREDS},
+        monkeypatch,
+        default_profile="alpha",
+    )
+    assert code == ExitCode.SUCCESS
+    creds = aws_mgr.read_credentials()
+    assert creds.get("default", "aws_access_key_id") == "ASIAEXAMPLE"
+    assert creds.get("default", "x_keyfob_default_source") == "alpha"
