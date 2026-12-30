@@ -1,0 +1,244 @@
+import Foundation
+
+private var failures = 0
+private var checks = 0
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = #line) {
+    checks += 1
+    if !condition() {
+        failures += 1
+        fputs("FAIL [line \(line)]: \(message)\n", stderr)
+    }
+}
+
+private func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: String = "", line: Int = #line) {
+    checks += 1
+    if actual != expected {
+        failures += 1
+        let suffix = message.isEmpty ? "" : " (\(message))"
+        fputs("FAIL [line \(line)]: expected \(expected), got \(actual)\(suffix)\n", stderr)
+    }
+}
+
+@main
+enum KeyfobAppTests {
+    static func main() {
+        let baseNow = AWSParser.shared.parseISO8601Date("2026-12-30T12:00:00Z")!
+
+        // Formatting
+        expectEqual(
+            AWSParser.shared.formatTimeRemaining(expiry: baseNow.addingTimeInterval(45), now: baseNow),
+            "<1m"
+        )
+        expectEqual(
+            AWSParser.shared.formatTimeRemaining(expiry: baseNow.addingTimeInterval(135 * 60), now: baseNow),
+            "2h 15m"
+        )
+        expectEqual(
+            AWSParser.shared.formatTimeRemaining(expiry: baseNow.addingTimeInterval(-5), now: baseNow),
+            "EXPIRED"
+        )
+        expectEqual(
+            AWSParser.shared.formatCompactTimeRemaining(expiry: baseNow.addingTimeInterval(45), now: baseNow),
+            "<1m"
+        )
+        expectEqual(
+            AWSParser.shared.formatCompactTimeRemaining(expiry: baseNow.addingTimeInterval(45 * 60), now: baseNow),
+            "45m"
+        )
+        expectEqual(
+            AWSParser.shared.formatCompactTimeRemaining(expiry: baseNow.addingTimeInterval(135 * 60), now: baseNow),
+            "2h"
+        )
+        expectEqual(
+            AWSParser.shared.formatCompactTimeRemaining(expiry: baseNow.addingTimeInterval(26 * 3600), now: baseNow),
+            "1d"
+        )
+        expectEqual(
+            AWSParser.shared.formatCompactTimeRemaining(expiry: baseNow.addingTimeInterval(-10), now: baseNow),
+            "Expired"
+        )
+
+        // Status JSON parsing & overall health
+        do {
+            let json = """
+            {
+              "sso": {
+                "start_url": "https://example.awsapps.com/start",
+                "region": "eu-west-1",
+                "valid": true,
+                "expires_at": "2026-12-30T18:00:00Z",
+                "session_name": "keyfob",
+                "refreshable": true
+              },
+              "profiles": [
+                {
+                  "name": "dev",
+                  "account_id": "111111111111",
+                  "role_name": "PowerUserAccess",
+                  "enabled": true,
+                  "credentials_expiration": "2026-12-30T20:00:00Z"
+                },
+                {
+                  "name": "prod",
+                  "account_id": "222222222222",
+                  "role_name": "ReadOnlyAccess",
+                  "enabled": false,
+                  "credentials_expiration": null
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+            let parsed = AWSParser.shared.parsePythonStatusJSON(json, now: baseNow, warningThresholdSeconds: 1800)
+            expect(parsed != nil, "valid status JSON should decode")
+            expectEqual(parsed?.overallStatus, .active)
+            expectEqual(parsed?.nextExpiration(now: baseNow)?.label, "SSO session")
+        }
+
+        do {
+            let json = """
+            {
+              "sso": {
+                "start_url": "https://example.awsapps.com/start",
+                "region": "eu-west-1",
+                "valid": true,
+                "expires_at": "2026-12-30T18:00:00Z",
+                "refreshable": true
+              },
+              "profiles": [
+                {
+                  "name": "missing-creds",
+                  "account_id": "111111111111",
+                  "role_name": "Role",
+                  "enabled": true,
+                  "credentials_expiration": null
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+            let parsed = AWSParser.shared.parsePythonStatusJSON(json, now: baseNow, warningThresholdSeconds: 1800)
+            expectEqual(parsed?.overallStatus, .warning)
+        }
+
+        do {
+            let json = """
+            {
+              "sso": {
+                "start_url": "https://example.awsapps.com/start",
+                "region": "eu-west-1",
+                "valid": true,
+                "expires_at": "2026-12-30T18:00:00Z",
+                "refreshable": true
+              },
+              "profiles": [
+                {
+                  "name": "bad-ts",
+                  "account_id": "111111111111",
+                  "role_name": "Role",
+                  "enabled": true,
+                  "credentials_expiration": "not-a-timestamp"
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+            let parsed = AWSParser.shared.parsePythonStatusJSON(json, now: baseNow, warningThresholdSeconds: 1800)
+            expectEqual(parsed?.overallStatus, .unknownExpiry)
+        }
+
+        // Doctor & Discovery JSON decoding
+        do {
+            let doctorJSON = """
+            {
+              "ok": false,
+              "checks": [
+                {"name": "Python", "ok": true, "fatal": true, "detail": "3.13.0"},
+                {"name": "accounts.yaml", "ok": false, "fatal": true, "detail": "missing"}
+              ]
+            }
+            """.data(using: .utf8)!
+            let report = AWSParser.shared.parseDoctorJSON(doctorJSON)
+            expectEqual(report?.ok, false)
+            expectEqual(report?.checks.count, 2)
+        }
+
+        do {
+            let discoveryJSON = """
+            {
+              "sso_start_url": "https://example.awsapps.com/start",
+              "sso_region": "eu-west-1",
+              "sso_session_name": "keyfob",
+              "accounts": [
+                {
+                  "account_id": "111111111111",
+                  "account_name": "Dev Sandbox",
+                  "email_address": "dev@example.com",
+                  "roles": [
+                    {"role_name": "PowerUserAccess", "suggested_profile": "dev-sandbox"}
+                  ]
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+            let report = AWSParser.shared.parseDiscoveryJSON(discoveryJSON)
+            expectEqual(report?.accounts.count, 1)
+            expectEqual(report?.accounts.first?.roles.first?.suggested_profile, "dev-sandbox")
+        }
+
+        // Log trimming & redaction
+        do {
+            let longLog = (1...20).map { "line-\($0)-payload" }.joined(separator: "\n") + "\n"
+            let trimmed = ProcessRunner.trimLogPreservingLines(longLog, highWater: 100, keep: 80)
+            expect(trimmed.hasPrefix("line-"), "trimmed log must start on line boundary")
+            expect(trimmed.hasSuffix("line-20-payload\n"), "trimmed log must keep tail")
+
+            let redacted = LogRedactor.redact("aws_access_key_id=AKIAIOSFODNN7EXAMPLE secret_key: mysecret123")
+            expect(!redacted.contains("AKIAIOSFODNN7EXAMPLE"), "AKIA key redacted")
+            expect(!redacted.contains("mysecret123"), "secret key redacted")
+        }
+
+        // Exit codes & Menu bar renderer
+        expectEqual(KeyfobExit.from(5), .dependencyMissing)
+        expectEqual(KeyfobExit.from(130)?.isCancelled, true)
+        expectEqual(KeyfobExit.from(7)?.isTransient, true)
+
+        do {
+            var status = StatusData()
+            status.isKnown = true
+            status.ssoStatus = .active
+            status.overallStatus = .active
+            status.ssoExpiresAt = baseNow.addingTimeInterval(135 * 60)
+
+            let compact = MenuBarIconRenderer.presentation(
+                status: status, activeOperation: nil, signInRequired: false,
+                lockContendedSince: nil, displayStyle: .compactTimer, now: baseNow
+            )
+            expectEqual(compact.title, "2h")
+            expect(compact.tooltip.contains("SSO session"), "tooltip names next expiry")
+
+            let full = MenuBarIconRenderer.presentation(
+                status: status, activeOperation: nil, signInRequired: false,
+                lockContendedSince: nil, displayStyle: .fullTimer, now: baseNow
+            )
+            expectEqual(full.title, "2h 15m")
+
+            let iconOnly = MenuBarIconRenderer.presentation(
+                status: status, activeOperation: nil, signInRequired: false,
+                lockContendedSince: nil, displayStyle: .iconOnly, now: baseNow
+            )
+            expectEqual(iconOnly.title, "")
+
+            let setup = MenuBarIconRenderer.presentation(
+                status: StatusData.unavailable(reason: "missing", configMissing: true),
+                activeOperation: nil, signInRequired: false,
+                lockContendedSince: nil, displayStyle: .compactTimer, now: baseNow
+            )
+            expectEqual(setup.title, "Setup")
+        }
+
+        if failures > 0 {
+            fputs("\n\(failures) of \(checks) KeyfobApp Swift checks FAILED.\n", stderr)
+            exit(1)
+        }
+        print("All \(checks) KeyfobApp Swift checks passed.")
+    }
+}

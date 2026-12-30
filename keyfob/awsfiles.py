@@ -1,0 +1,278 @@
+import configparser
+import contextlib
+import os
+import re
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import paths
+from .errors import ExitCode, KeyfobError
+from .logger import log
+
+#: Keys update_config manages itself. Anything else found in an adopted section
+#: (such as `output` or `cli_pager`) is carried across verbatim.
+_MANAGED_KEYS = frozenset(
+    {
+        "sso_start_url",
+        "sso_region",
+        "sso_session",
+        "sso_account_id",
+        "sso_role_name",
+        "region",
+    }
+)
+
+#: Requesting this scope makes IAM Identity Center issue a refresh token
+#: alongside the access token so sessions can renew unattended.
+SSO_REGISTRATION_SCOPES = "sso:account:access"
+
+_BLOCK_PLACEHOLDER = "\x00keyfob_managed_block\x00"
+
+_SECTION_HEADER = re.compile(r"^\s*\[(?P<name>[^\]]+)\]\s*$")
+
+
+def _extract_profile_sections(
+    text: str, profile_names: set, session_name: str | None = None
+) -> tuple[str, dict]:
+    """Remove ``[profile <name>]`` sections for ``profile_names`` from ``text``.
+
+    Returns the remaining text and ``{profile_name: {key: value}}`` for each
+    section removed so non-managed keys can be preserved. Also drops any stray
+    ``[sso-session <session_name>]`` section outside the managed block to avoid
+    duplicate session definitions.
+    """
+    if not profile_names and not session_name:
+        return text, {}
+
+    session_header = f"sso-session {session_name}" if session_name else None
+
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    extracted: dict[str, dict] = {}
+    current: str | None = None
+    dropping = False
+
+    for line in lines:
+        header = _SECTION_HEADER.match(line)
+        if header:
+            name = header.group("name").strip()
+            target = name[len("profile "):].strip() if name.startswith("profile ") else None
+            current = target if target in profile_names else None
+            dropping = session_header is not None and name == session_header
+            if current is not None:
+                extracted.setdefault(current, {})
+                continue
+            if dropping:
+                continue
+        if current is not None:
+            stripped = line.strip()
+            if stripped and not stripped.startswith(("#", ";")) and "=" in stripped:
+                key, _, value = stripped.partition("=")
+                extracted[current][key.strip()] = value.strip()
+            continue
+        if dropping:
+            continue
+        kept.append(line)
+
+    return "".join(kept), extracted
+
+
+def atomic_write(path: Path, write_fn, mode: int = 0o600, secure_dir: bool = False):
+    """Write ``path`` atomically at ``mode``, never leaving a partial file behind."""
+    d = path.parent
+    if secure_dir:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    else:
+        d.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            write_fn(f)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Path):
+    """Hold an exclusive non-blocking lock for the duration of the block."""
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(lock_path, "w") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+            except OSError as e:
+                raise KeyfobError(
+                    "Another keyfob run is in progress.", ExitCode.LOCK_HELD
+                ) from e
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                raise KeyfobError(
+                    "Another keyfob run is in progress.", ExitCode.LOCK_HELD
+                ) from e
+        try:
+            yield handle
+        finally:
+            if os.name == "nt":
+                import msvcrt
+
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+                except OSError:
+                    pass
+
+
+class AWSFilesManager:
+    def __init__(self, aws_dir: Path | None = None):
+        self.aws_dir = Path(aws_dir) if aws_dir is not None else paths.aws_dir()
+        if aws_dir is not None:
+            self.config_path = self.aws_dir / "config"
+            self.credentials_path = self.aws_dir / "credentials"
+        else:
+            self.config_path = paths.aws_config_file()
+            self.credentials_path = paths.aws_credentials_file()
+        self.lock_path = self.aws_dir / ".keyfob.lock"
+
+    def update_config(
+        self,
+        sso_start_url: str,
+        sso_region: str,
+        profiles: list,
+        session_name: str = "keyfob",
+    ):
+        config_content = ""
+        if self.config_path.exists():
+            with open(self.config_path) as f:
+                config_content = f.read()
+
+        pattern = re.compile(
+            r"# >>> keyfob managed >>>.*?# <<< keyfob managed <<<\n?", re.DOTALL
+        )
+        had_managed_block = bool(pattern.search(config_content))
+        unmanaged_content = pattern.sub(_BLOCK_PLACEHOLDER, config_content, count=1)
+
+        wanted = {p.get("profile") for p in profiles if p.get("profile")}
+        unmanaged_content, adopted = _extract_profile_sections(
+            unmanaged_content, wanted, session_name
+        )
+        if adopted and not had_managed_block:
+            log.info(
+                "Adopting %d pre-existing profile section(s) into the managed block: %s",
+                len(adopted),
+                ", ".join(sorted(adopted)),
+            )
+
+        managed_config = [
+            "# >>> keyfob managed >>>",
+            "# This block is managed by keyfob. Manual edits inside it will be overwritten.",
+            "",
+            f"[sso-session {session_name}]",
+            f"sso_start_url = {sso_start_url}",
+            f"sso_region = {sso_region}",
+            f"sso_registration_scopes = {SSO_REGISTRATION_SCOPES}",
+            "",
+        ]
+
+        for p in profiles:
+            profile_name = p.get("profile")
+            account_id = p.get("account_id")
+            role_name = p.get("role_name")
+
+            if not all([profile_name, account_id, role_name]):
+                log.warning("Skipping incomplete profile entry: %s", p)
+                continue
+
+            managed_config.append(f"[profile {profile_name}]")
+            managed_config.append(f"sso_session = {session_name}")
+            managed_config.append(f"sso_account_id = {account_id}")
+            managed_config.append(f"sso_role_name = {role_name}")
+            managed_config.append(f"region = {sso_region}")
+            for key, value in sorted(adopted.get(profile_name, {}).items()):
+                if key not in _MANAGED_KEYS:
+                    managed_config.append(f"{key} = {value}")
+            managed_config.append("")
+
+        managed_config.append("# <<< keyfob managed <<<")
+        managed_config_text = "\n".join(managed_config) + "\n"
+
+        if had_managed_block:
+            new_content = unmanaged_content.replace(_BLOCK_PLACEHOLDER, managed_config_text, 1)
+        else:
+            base = unmanaged_content.rstrip("\n")
+            new_content = (base + "\n\n" if base else "") + managed_config_text
+
+        atomic_write(self.config_path, lambda f: f.write(new_content), 0o600, secure_dir=True)
+        log.info("AWS config file updated.")
+
+    def read_credentials(self) -> configparser.RawConfigParser:
+        creds = configparser.RawConfigParser(strict=False)
+        if self.credentials_path.exists():
+            creds.read(self.credentials_path)
+        return creds
+
+    def clear_credentials(self):
+        """Truncate the credentials file atomically at 0600."""
+        atomic_write(self.credentials_path, lambda f: f.write(""), 0o600, secure_dir=True)
+
+    def backup_credentials(self, keep: int = 3):
+        """Snapshot the credentials file into ~/.keyfob/backups at 0700/0600."""
+        if not self.credentials_path.exists():
+            return None
+
+        backup_dir = paths.backup_dir()
+        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(backup_dir, 0o700)
+        except OSError:
+            pass
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        destination = backup_dir / f"credentials.{stamp}.bak"
+        content = self.credentials_path.read_text()
+        atomic_write(destination, lambda f: f.write(content), 0o600)
+
+        existing = sorted(backup_dir.glob("credentials.*.bak"), reverse=True)
+        for stale in existing[keep:]:
+            stale.unlink(missing_ok=True)
+        return destination
+
+    def purge_backups(self):
+        """Remove every credential backup. Called by ``reset``."""
+        backup_dir = paths.backup_dir()
+        if not backup_dir.exists():
+            return 0
+        removed = 0
+        for stale in backup_dir.glob("credentials.*.bak"):
+            stale.unlink(missing_ok=True)
+            removed += 1
+        return removed
+
+    def write_credentials(self, aws_credentials: configparser.RawConfigParser):
+        try:
+            self.backup_credentials()
+        except OSError as e:
+            log.warning("Failed to back up credentials: %s", e)
+
+        atomic_write(self.credentials_path, lambda f: aws_credentials.write(f), 0o600, secure_dir=True)
+        log.info("AWS credentials file updated.")

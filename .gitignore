@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# User configuration (may contain account IDs)
+accounts.yaml
+
+# macOS build artifacts
+.DS_Store
+macos/Keyfob.app/
+macos/.build/
+macos/.build-bundle/
+*.dmg
+*.dmg.sha256
+*.icns

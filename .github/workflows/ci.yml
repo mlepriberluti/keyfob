@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: mypy keyfob --ignore-missing-imports
+      - run: pytest --cov=keyfob --cov-report=term-missing
+      - name: Coverage gate on core modules
+        run: |
+          coverage report \
+            --include='*/keyfob/config.py,*/keyfob/awsfiles.py,*/keyfob/status.py,*/keyfob/credentials.py,*/keyfob/discover.py' \
+            --fail-under=80
+
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: shellcheck macos/build.sh macos/package_dmg.sh macos/install_launch_agent.sh macos/Tests/run_tests.sh
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./macos/build.sh
+      - run: lipo -info macos/Keyfob.app/Contents/MacOS/Keyfob
+      - run: lipo -archs macos/Keyfob.app/Contents/MacOS/Keyfob | grep -q arm64
+      - run: lipo -archs macos/Keyfob.app/Contents/MacOS/Keyfob | grep -q x86_64
+      - run: ./macos/Tests/run_tests.sh
+
+  invariants:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: No string-sniffing in Swift decision paths
+        run: |
+          ! grep -rn 'output.contains(' macos/Sources/
+      - name: No blanket TLS warning suppression
+        run: |
+          ! grep -rnE '^[[:space:]]*(urllib3\.)?disable_warnings\(' keyfob/
+          ! grep -rnE '^[[:space:]]*warnings\.(simplefilter|filterwarnings)\([[:space:]]*["'"'"']ignore["'"'"']' keyfob/
+      - name: No personal absolute paths
+        run: |
+          ! grep -rIn --exclude-dir=.git --exclude='*.md' -E '/Users/[a-z]+' keyfob macos tests
+      - name: No tracked build artifacts or live configs
+        run: |
+          ! git ls-files | grep -E '(^|/)__pycache__/|\.pyc$|\.app/|\.dmg$|^accounts\.yaml$'

@@ -1,0 +1,71 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "keyfob"
+version = "0.1.0"
+description = "Small AWS IAM Identity Center (SSO) credential helper and macOS menu-bar app"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Mattia Lepri Berluti" }]
+requires-python = ">=3.10"
+keywords = ["aws", "sso", "iam-identity-center", "credentials", "cli", "macos"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "boto3>=1.34.0",
+    "certifi>=2024.0.0",
+    "ruamel.yaml>=0.18.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/mlepriberluti/keyfob"
+Repository = "https://github.com/mlepriberluti/keyfob"
+Issues = "https://github.com/mlepriberluti/keyfob/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-cov", "ruff", "mypy"]
+
+[project.scripts]
+keyfob = "keyfob.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["keyfob"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -m 'not network'"
+markers = [
+    "network: requires outbound internet access (deselected by default)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ARG", "SLF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ARG", "SLF"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = false

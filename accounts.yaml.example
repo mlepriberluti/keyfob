@@ -1,0 +1,23 @@
+# Copy to ~/.config/keyfob/accounts.yaml (or run `keyfob discover` / Setup Wizard)
+sso_start_url: https://d-0000000000.awsapps.com/start
+sso_region: eu-west-1
+# Optional: custom session name for [sso-session <name>] in ~/.aws/config (defaults to "keyfob")
+# sso_session_name: keyfob
+# Optional: corporate proxy root CA PEM merged with standard roots
+# ca_bundle: /path/to/corporate-ca.pem
+
+profiles:
+  - profile: dev
+    account_id: "111111111111"   # keep quoted so YAML treats it as a string
+    role_name: PowerUserAccess
+    enabled: true
+
+  - profile: staging
+    account_id: "222222222222"
+    role_name: ReadOnlyAccess
+    enabled: true
+
+  - profile: prod
+    account_id: "333333333333"
+    role_name: ReadOnlyAccess
+    enabled: false
