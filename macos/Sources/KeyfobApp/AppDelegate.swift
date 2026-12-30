@@ -11,6 +11,8 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
         installMainMenu()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "io.github.mlepriberluti.keyfob.statusitem"
+        statusItem.isVisible = true
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(statusItemClicked(_:))
@@ -277,6 +279,36 @@ public class AppDelegate: NSObject, NSApplicationDelegate {
         if alert.runModal() == .alertFirstButtonReturn {
             KeyfobBackend.shared.stopLockHolder(pid: holder.pid)
         }
+    }
+
+    private func isStatusItemReachableOnScreen() -> Bool {
+        guard let item = statusItem,
+              item.isVisible,
+              let button = item.button,
+              let win = button.window,
+              win.occlusionState.contains(.visible),
+              win.frame.width > 0 else {
+            return false
+        }
+        if let screen = win.screen ?? NSScreen.main,
+           let rightArea = screen.auxiliaryTopRightArea,
+           rightArea.width > 0 {
+            return rightArea.intersects(win.frame)
+        }
+        return true
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if KeyfobBackend.shared.currentStatus.configMissing {
+            SetupWizardWindowController.shared.showWizard()
+            return true
+        }
+        if isStatusItemReachableOnScreen(), let button = statusItem?.button {
+            popoverController.show(relativeTo: button)
+        } else {
+            ManageProfilesWindowController.shared.showManageWindow()
+        }
+        return true
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
